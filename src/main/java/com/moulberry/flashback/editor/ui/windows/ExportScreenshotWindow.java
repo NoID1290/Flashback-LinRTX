@@ -7,11 +7,11 @@ import com.moulberry.flashback.combo_options.VideoCodec;
 import com.moulberry.flashback.combo_options.VideoContainer;
 import com.moulberry.flashback.configuration.FlashbackConfigV1;
 import com.moulberry.flashback.editor.ui.ImGuiHelper;
+import com.moulberry.flashback.exporting.AsyncFileDialogs;
 import com.moulberry.flashback.exporting.ExportJob;
 import com.moulberry.flashback.exporting.ExportSettings;
 import com.moulberry.flashback.state.EditorState;
 import com.moulberry.flashback.state.EditorStateManager;
-import com.moulberry.flashback.utils.AsyncFileDialogs;
 import imgui.moulberry90.ImGui;
 import imgui.moulberry90.flag.ImGuiWindowFlags;
 import net.minecraft.client.Minecraft;
@@ -88,7 +88,7 @@ public class ExportScreenshotWindow {
                 }
             }
 
-            boolean isFullscreen = Minecraft.getInstance().getWindow().isExclusiveFullscreen();
+            boolean isFullscreen = Minecraft.getInstance().getWindow().isFullscreen();
             if (isFullscreen) {
                 ImGui.separator();
                 ImGui.textWrapped(I18n.get("flashback.export_disable_fullscreen"));
@@ -115,11 +115,15 @@ public class ExportScreenshotWindow {
 
                         VideoCodec codec = VideoContainer.PNG_SEQUENCE.getSupportedVideoCodecs(transparent)[0];
                         String encoder = codec.getEncoders()[0];
+                        int convergenceSubFrames = (config.internalExport.convergenceSubFrames != null && config.internalExport.convergenceSubFrames.length == 1)
+                            ? Math.max(0, config.internalExport.convergenceSubFrames[0])
+                            : 0;
                         ExportSettings settings = new ExportSettings(null, copiedEditorState,
                             player.position(), player.getYRot(), player.getXRot(),
                             config.internalExport.resolution[0], config.internalExport.resolution[1], tick, tick,
                             config.internalExport.projection, config.internalExport.orthographicZoom[0],
                             1, false, false,
+                            convergenceSubFrames, config.internalExport.accumulateSubFrames,
                             VideoContainer.PNG_SEQUENCE, codec, encoder, 0, transparent, ssaa, noGui,
                             false, null,
                             path, null);

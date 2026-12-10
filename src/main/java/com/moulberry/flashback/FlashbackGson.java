@@ -3,6 +3,8 @@ package com.moulberry.flashback;
 import com.google.gson.Gson;
 import com.google.gson.GsonBuilder;
 import com.mojang.authlib.properties.PropertyMap;
+import com.moulberry.flashback.compat.irlights.GlobalLightSettingsData;
+import com.moulberry.flashback.compat.irlights.LightKeyframeData;
 import com.moulberry.flashback.keyframe.Keyframe;
 import com.moulberry.flashback.keyframe.KeyframeRegistry;
 import com.moulberry.flashback.keyframe.KeyframeType;
@@ -41,7 +43,11 @@ public class FlashbackGson {
             .registerTypeAdapter(TimeOfDayKeyframe.class, new TimeOfDayKeyframe.TypeAdapter())
             .registerTypeAdapter(FreezeKeyframe.class, new FreezeKeyframe.TypeAdapter())
             .registerTypeAdapter(BlockOverrideKeyframe.class, new BlockOverrideKeyframe.TypeAdapter())
+            .registerTypeAdapter(LightKeyframeData.class, new LightKeyframeData.TypeAdapter())
+            .registerTypeAdapter(GlobalLightSettingsData.class, new GlobalLightSettingsData.TypeAdapter())
             .registerTypeAdapter(AudioKeyframe.class, new AudioKeyframe.TypeAdapter())
+            .registerTypeAdapter(LightKeyframe.class, new LightKeyframe.TypeAdapter())
+            .registerTypeAdapter(LightGlobalsKeyframe.class, new LightGlobalsKeyframe.TypeAdapter())
             .registerTypeAdapter(Keyframe.class, new Keyframe.TypeAdapter())
 
             .registerTypeAdapter(EditorSceneHistoryAction.SetKeyframe.class, new EditorSceneHistoryAction.SetKeyframe.TypeAdapter())

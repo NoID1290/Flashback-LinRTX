@@ -1,5 +1,8 @@
 package com.moulberry.flashback.keyframe.handler;
 
+import com.moulberry.flashback.compat.irlights.GlobalLightSettingsData;
+import com.moulberry.flashback.compat.irlights.IrlLightsCompat;
+import com.moulberry.flashback.compat.irlights.LightKeyframeData;
 import com.moulberry.flashback.keyframe.change.*;
 import com.moulberry.flashback.state.EditorState;
 import com.moulberry.flashback.state.EditorStateManager;
@@ -14,7 +17,8 @@ public record MinecraftKeyframeHandler(Minecraft minecraft) implements KeyframeH
 
     private static final Set<Class<? extends KeyframeChange>> supportedChanges = Set.of(
             KeyframeChangeCameraPosition.class, KeyframeChangeCameraPositionOrbit.class, KeyframeChangeTrackEntity.class,
-            KeyframeChangeFov.class, KeyframeChangeTimeOfDay.class, KeyframeChangeCameraShake.class
+            KeyframeChangeFov.class, KeyframeChangeTimeOfDay.class, KeyframeChangeCameraShake.class,
+            KeyframeChangeLight.class, KeyframeChangeLightGlobals.class
     );
 
     @Override
@@ -75,5 +79,15 @@ public record MinecraftKeyframeHandler(Minecraft minecraft) implements KeyframeH
         if (editorState != null) {
             editorState.replayVisuals.setCameraShake(frequencyX, amplitudeX, frequencyY, amplitudeY);
         }
+    }
+
+    @Override
+    public void applyLight(LightKeyframeData data) {
+        IrlLightsCompat.applyLightState(data);
+    }
+
+    @Override
+    public void applyLightGlobals(GlobalLightSettingsData data) {
+        IrlLightsCompat.applyGlobalSettings(data);
     }
 }

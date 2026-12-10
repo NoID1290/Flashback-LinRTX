@@ -1,16 +1,23 @@
 package com.moulberry.flashback.mixin.playback;
 
+import com.llamalad7.mixinextras.injector.v2.WrapWithCondition;
 import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
 import com.llamalad7.mixinextras.injector.wrapoperation.WrapOperation;
+import com.mojang.blaze3d.systems.CommandEncoder;
+import com.mojang.blaze3d.textures.GpuTexture;
+import com.mojang.blaze3d.vertex.PoseStack;
 import com.moulberry.flashback.Flashback;
-import com.moulberry.flashback.state.EditorState;
-import com.moulberry.flashback.state.EditorStateManager;
-import net.minecraft.client.CloudStatus;
+import com.moulberry.flashback.ext.ItemInHandRendererExt;
+import net.minecraft.client.DeltaTracker;
 import net.minecraft.client.Minecraft;
-import net.minecraft.client.Options;
+import net.minecraft.client.gui.render.GuiRenderer;
 import net.minecraft.client.multiplayer.MultiPlayerGameMode;
 import net.minecraft.client.player.AbstractClientPlayer;
+import net.minecraft.client.player.LocalPlayer;
 import net.minecraft.client.renderer.GameRenderer;
+import net.minecraft.client.renderer.ItemInHandRenderer;
+import net.minecraft.client.renderer.SubmitNodeCollector;
+import net.minecraft.world.entity.Entity;
 import net.minecraft.world.level.GameType;
 import org.spongepowered.asm.mixin.Final;
 import org.spongepowered.asm.mixin.Mixin;
@@ -24,25 +31,35 @@ import java.util.Objects;
 
 @Mixin(GameRenderer.class)
 public abstract class MixinGameRenderer {
+    /*
+     * Render item in hand for spectators in a replay
+     */
+
     @Shadow
     @Final
     Minecraft minecraft;
 
-    @WrapOperation(method = "extractOptions", at = @At(value = "INVOKE", target = "Lnet/minecraft/client/Options;getCloudStatus()Lnet/minecraft/client/CloudStatus;"), require = 0)
-    public CloudStatus extractOptions_getCloudStatus(Options instance, Operation<CloudStatus> original) {
-        EditorState editorState = EditorStateManager.getCurrent();
-        if (editorState != null && !editorState.replayVisuals.renderSky) {
-            return CloudStatus.OFF;
-        } else {
-            return original.call(instance);
-        }
+    @WrapWithCondition(
+        method = "render",
+        at = @At(
+            value = "INVOKE",
+            target = "Lcom/mojang/blaze3d/systems/CommandEncoder;clearDepthTexture(Lcom/mojang/blaze3d/textures/GpuTexture;D)V",
+            ordinal = 0
+        )
+    )
+    public boolean render_noGui_clearDepth(CommandEncoder instance, GpuTexture depthTexture, double depth) {
+        return !(Flashback.isExporting() && Flashback.EXPORT_JOB.getSettings().noGui());
     }
 
-    @Inject(method = "render", at = @At(value = "INVOKE", target = "Lcom/mojang/renderpearl/api/commands/CommandEncoder;clearDepthTexture(Lcom/mojang/renderpearl/api/textures/GpuTexture;D)V", remap = false, ordinal = 0), cancellable = true)
-    public void render_noGui(CallbackInfo ci) {
-        if (Flashback.isExporting() && Flashback.EXPORT_JOB.getSettings().noGui()) {
-            ci.cancel();
-        }
+    @WrapWithCondition(
+        method = "render",
+        at = @At(
+            value = "INVOKE",
+            target = "Lnet/minecraft/client/gui/render/GuiRenderer;render()V"
+        )
+    )
+    public boolean render_noGui_renderGui(GuiRenderer instance) {
+        return !(Flashback.isExporting() && Flashback.EXPORT_JOB.getSettings().noGui());
     }
 
     @WrapOperation(method = "renderItemInHand", at = @At(value = "INVOKE", target = "Lnet/minecraft/client/multiplayer/MultiPlayerGameMode;getPlayerMode()Lnet/minecraft/world/level/GameType;"))
@@ -52,6 +69,20 @@ public abstract class MixinGameRenderer {
             return Objects.requireNonNullElse(spectatingPlayer.gameMode(), GameType.SURVIVAL);
         }
         return original.call(instance);
+    }
+
+    @WrapOperation(method = "renderItemInHand", at = @At(value = "INVOKE", target = "Lnet/minecraft/client/renderer/ItemInHandRenderer;submitHandsWithItems(FLcom/mojang/blaze3d/vertex/PoseStack;Lnet/minecraft/client/renderer/SubmitNodeCollector;Lnet/minecraft/client/player/LocalPlayer;I)V"))
+    public void renderItemInHand_submitHandsWithItems(ItemInHandRenderer instance, final float frameInterp, final PoseStack poseStack,
+        final SubmitNodeCollector submitNodeCollector, final LocalPlayer player, final int lightCoords, Operation<Void> original
+    ) {
+        AbstractClientPlayer spectatingPlayer = Flashback.getSpectatingPlayer();
+        if (spectatingPlayer != null) {
+            Entity entity = this.minecraft.getCameraEntity() == null ? this.minecraft.player : this.minecraft.getCameraEntity();
+            float frozenPartialTick = this.minecraft.level.tickRateManager().isEntityFrozen(entity) ? 1.0f : frameInterp;
+            ((ItemInHandRendererExt)instance).flashback$renderHandsWithItems(frozenPartialTick, poseStack, submitNodeCollector, spectatingPlayer, lightCoords, null);
+        } else {
+            original.call(instance, frameInterp, poseStack, submitNodeCollector, player, lightCoords);
+        }
     }
 
     @Inject(method = "tryTakeScreenshotIfNeeded", at = @At("HEAD"), cancellable = true)

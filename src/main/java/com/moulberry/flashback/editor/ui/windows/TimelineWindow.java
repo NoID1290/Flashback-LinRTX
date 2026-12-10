@@ -3,7 +3,10 @@ package com.moulberry.flashback.editor.ui.windows;
 import com.moulberry.flashback.Flashback;
 import com.moulberry.flashback.FlashbackGson;
 import com.moulberry.flashback.Utils;
+import com.moulberry.flashback.compat.irlights.IrlLightsCompat;
+import com.moulberry.flashback.compat.irlights.LightKeyframeData;
 import com.moulberry.flashback.editor.CopiedKeyframes;
+import com.moulberry.flashback.ext.MinecraftExt;
 import com.moulberry.flashback.editor.SavedTrack;
 import com.moulberry.flashback.editor.SelectedKeyframes;
 import com.moulberry.flashback.editor.keybinds.Keybinds;
@@ -13,7 +16,10 @@ import com.moulberry.flashback.keyframe.KeyframeType;
 import com.moulberry.flashback.keyframe.KeyframeRegistry;
 import com.moulberry.flashback.keyframe.handler.MinecraftKeyframeHandler;
 import com.moulberry.flashback.keyframe.impl.CameraOrbitKeyframe;
+import com.moulberry.flashback.keyframe.impl.LightGlobalsKeyframe;
+import com.moulberry.flashback.keyframe.impl.LightKeyframe;
 import com.moulberry.flashback.keyframe.types.CameraKeyframeType;
+import com.moulberry.flashback.keyframe.types.LightKeyframeType;
 import com.moulberry.flashback.keyframe.types.TimelapseKeyframeType;
 import com.moulberry.flashback.record.ReplayMarker;
 import com.moulberry.flashback.state.EditorScene;
@@ -29,7 +35,6 @@ import com.moulberry.flashback.playback.ReplayServer;
 import com.moulberry.flashback.editor.ui.ImGuiHelper;
 import com.moulberry.flashback.record.FlashbackMeta;
 import com.moulberry.flashback.state.KeyframeTrack;
-import com.moulberry.flashback.utils.InputHelper;
 import com.moulberry.flashback.visuals.ReplayVisuals;
 import imgui.moulberry90.ImDrawList;
 import imgui.moulberry90.ImGui;
@@ -38,7 +43,6 @@ import imgui.moulberry90.flag.ImGuiCol;
 import imgui.moulberry90.flag.ImGuiComboFlags;
 import imgui.moulberry90.flag.ImGuiHoveredFlags;
 import imgui.moulberry90.flag.ImGuiInputTextFlags;
-import imgui.moulberry90.flag.ImGuiKey;
 import imgui.moulberry90.flag.ImGuiMouseButton;
 import imgui.moulberry90.flag.ImGuiMouseCursor;
 import imgui.moulberry90.flag.ImGuiPopupFlags;
@@ -56,6 +60,7 @@ import net.minecraft.world.phys.Vec3;
 import org.jetbrains.annotations.Nullable;
 import org.joml.Vector2f;
 import org.joml.Vector3d;
+import org.lwjgl.glfw.GLFW;
 
 import java.time.Instant;
 import java.util.*;
@@ -292,8 +297,8 @@ public class TimelineWindow {
         }
 
         if (grabbedPlayback && !editorScene.keyframeTracks.isEmpty()) {
-            boolean isCtrlDown = InputHelper.isCtrlDownRaw();
-            boolean isShiftDown = InputHelper.isShiftDownRaw();
+            boolean isCtrlDown = ImGui.isKeyDown(GLFW.GLFW_KEY_LEFT_CONTROL) || ImGui.isKeyDown(GLFW.GLFW_KEY_RIGHT_CONTROL);
+            boolean isShiftDown = ImGui.isKeyDown(GLFW.GLFW_KEY_LEFT_SHIFT) || ImGui.isKeyDown(GLFW.GLFW_KEY_RIGHT_SHIFT);
 
             if (isShiftDown) {
                 int closestTick = findClosestKeyframeForSnap(cursorTicks);
@@ -635,7 +640,7 @@ public class TimelineWindow {
 
                     int target = timelineXToReplayTick(mouseX - x);
 
-                    if (InputHelper.isShiftDownRaw()) {
+                    if (ImGui.isKeyDown(GLFW.GLFW_KEY_LEFT_SHIFT) || ImGui.isKeyDown(GLFW.GLFW_KEY_RIGHT_SHIFT)) {
                         int closestTick = findClosestKeyframeForSnap(target);
                         if (closestTick != -1) {
                             target = closestTick;
@@ -651,7 +656,7 @@ public class TimelineWindow {
 
                     int target = timelineXToReplayTick(mouseX - x);
 
-                    if (InputHelper.isShiftDownRaw()) {
+                    if (ImGui.isKeyDown(GLFW.GLFW_KEY_LEFT_SHIFT) || ImGui.isKeyDown(GLFW.GLFW_KEY_RIGHT_SHIFT)) {
                         int closestTick = findClosestKeyframeForSnap(target);
                         if (closestTick != -1) {
                             target = closestTick;
@@ -689,7 +694,7 @@ public class TimelineWindow {
                 if (grabbedPlayback) {
                     int desiredTick = timelineXToReplayTick(mouseX - x);
 
-                    if (InputHelper.isShiftDownRaw()) {
+                    if (ImGui.isKeyDown(GLFW.GLFW_KEY_LEFT_SHIFT) || ImGui.isKeyDown(GLFW.GLFW_KEY_RIGHT_SHIFT)) {
                         int closestTick = findClosestKeyframeForSnap(desiredTick);
                         if (closestTick != -1) {
                             desiredTick = closestTick;
@@ -755,23 +760,23 @@ public class TimelineWindow {
         boolean pressedCopy = Keybinds.COPY.isPressed(false);
         boolean pressedPaste = Keybinds.PASTE.isPressed(false);
 
-        boolean pressedDelete = ImGui.isKeyPressed(ImGuiKey.Delete, false) || ImGui.isKeyPressed(ImGuiKey.Backspace, false);
+        boolean pressedDelete = ImGui.isKeyPressed(GLFW.GLFW_KEY_DELETE, false) || ImGui.isKeyPressed(GLFW.GLFW_KEY_BACKSPACE, false);
 
         if (Keybinds.PAUSE.isPressed(false)) {
             togglePaused(replayServer);
         }
-        if (ImGui.isKeyPressed(ImGuiKey.LeftArrow, false)) {
+        if (ImGui.isKeyPressed(GLFW.GLFW_KEY_LEFT, false)) {
             pendingStepBackwardsTicks += ReplayUI.isCtrlOrCmdDown() ? 5 : 1;
-        } else if (pendingStepBackwardsTicks > 0 && !ImGui.isKeyDown(ImGuiKey.LeftArrow)) {
+        } else if (pendingStepBackwardsTicks > 0 && !ImGui.isKeyDown(GLFW.GLFW_KEY_LEFT)) {
             replayServer.goToReplayTick(Math.max(0, replayServer.getReplayTick() - pendingStepBackwardsTicks));
             replayServer.forceApplyKeyframes.set(true);
             pendingStepBackwardsTicks = 0;
         }
-        if (ImGui.isKeyPressed(ImGuiKey.RightArrow, false)) {
+        if (ImGui.isKeyPressed(GLFW.GLFW_KEY_RIGHT, false)) {
             replayServer.goToReplayTick(Math.min(totalTicks, cursorTicks + (ReplayUI.isCtrlOrCmdDown() ? 5 : 1)));
             replayServer.forceApplyKeyframes.set(true);
         }
-        if (ImGui.isKeyPressed(ImGuiKey.UpArrow, false)) {
+        if (ImGui.isKeyPressed(GLFW.GLFW_KEY_UP, false)) {
             int nextKeyframeTick;
             if (editorScene.exportStartTicks >= 0 && editorScene.exportStartTicks > cursorTicks) {
                 nextKeyframeTick = editorScene.exportStartTicks;
@@ -796,7 +801,7 @@ public class TimelineWindow {
             replayServer.goToReplayTick(nextKeyframeTick);
             replayServer.forceApplyKeyframes.set(true);
         }
-        if (ImGui.isKeyPressed(ImGuiKey.DownArrow, false)) {
+        if (ImGui.isKeyPressed(GLFW.GLFW_KEY_DOWN, false)) {
             int previousKeyframeTick;
             if (editorScene.exportEndTicks >= 0 && editorScene.exportEndTicks < cursorTicks) {
                 previousKeyframeTick = editorScene.exportEndTicks;
@@ -1354,6 +1359,9 @@ public class TimelineWindow {
             if (modified > 0) {
                 editorScene.push(new EditorSceneHistoryEntry(undo, redo, I18n.get("flashback.modified_n_keyframes", modified)));
                 editorState.markDirty();
+                if (editingKeyframe instanceof LightKeyframe || editingKeyframe instanceof LightGlobalsKeyframe) {
+                    ((MinecraftExt) Minecraft.getInstance()).flashback$applyKeyframes();
+                }
             }
         });
 
@@ -1514,7 +1522,7 @@ public class TimelineWindow {
         if (grabbedPlayback) {
             int desiredTick = timelineXToReplayTick(mouseX - x);
 
-            if (InputHelper.isShiftDownRaw()) {
+            if (ImGui.isKeyDown(GLFW.GLFW_KEY_LEFT_SHIFT) || ImGui.isKeyDown(GLFW.GLFW_KEY_RIGHT_SHIFT)) {
                 int closestTick = findClosestKeyframeForSnap(desiredTick);
                 if (closestTick != -1) {
                     desiredTick = closestTick;
@@ -1614,7 +1622,7 @@ public class TimelineWindow {
             grabbedKeyframe = false;
         }
 
-        if (pendingStepBackwardsTicks > 0 && !ImGui.isKeyDown(ImGuiKey.LeftArrow)) {
+        if (pendingStepBackwardsTicks > 0 && !ImGui.isKeyDown(GLFW.GLFW_KEY_LEFT)) {
             replayServer.goToReplayTick(Math.max(0, replayServer.getReplayTick() - pendingStepBackwardsTicks));
             replayServer.forceApplyKeyframes.set(true);
             pendingStepBackwardsTicks = 0;
@@ -1628,7 +1636,7 @@ public class TimelineWindow {
         int grabbedScalePivotTick = -1;
         float grabbedScaleFactor = 0f;
 
-        if (InputHelper.isAltDownRaw()) {
+        if (ImGui.isKeyDown(GLFW.GLFW_KEY_LEFT_ALT) || ImGui.isKeyDown(GLFW.GLFW_KEY_RIGHT_ALT)) {
             int minTick = totalTicks;
             int maxTick = 0;
 
@@ -1665,7 +1673,7 @@ public class TimelineWindow {
             enableKeyframeMovement = true;
             grabbedDelta = timelineDeltaToReplayTickDelta(mouseX - grabbedKeyframeMouseX);
 
-            boolean isShiftDown = InputHelper.isShiftDownRaw();
+            boolean isShiftDown = ImGui.isKeyDown(GLFW.GLFW_KEY_LEFT_SHIFT) || ImGui.isKeyDown(GLFW.GLFW_KEY_RIGHT_SHIFT);
 
             if (isShiftDown) {
                 int closestTick = -1;
@@ -2041,6 +2049,15 @@ public class TimelineWindow {
                     Keyframe keyframe = createKeyframeWithPopup.render();
                     if (keyframe != null) {
                         upgradeToSceneWrite();
+                        if (keyframe instanceof LightKeyframe lk && (keyframeTrack.targetLightUid == null || keyframeTrack.targetLightUid.isEmpty())) {
+                            keyframeTrack.targetLightUid = lk.data.uid;
+                            if (keyframeTrack.customName == null) {
+                                keyframeTrack.customName = lk.data.name;
+                            }
+                            if (keyframeTrack.customColour == 0) {
+                                keyframeTrack.customColour = LightKeyframeData.rgbToAbgr(lk.data.r, lk.data.g, lk.data.b);
+                            }
+                        }
                         editorScene.setKeyframe(trackIndex, createKeyframeWithPopupTick, keyframe);
                         editorState.markDirty();
                         ImGui.closeCurrentPopup();
@@ -2181,6 +2198,7 @@ public class TimelineWindow {
                 if (ImGui.selectable(otherScene.name, selected) && !selected) {
                     upgradeToSceneWrite();
                     editorState.setSceneIndex(i, editorSceneStamp);
+                    ((MinecraftExt) Minecraft.getInstance()).flashback$applyKeyframes();
                 }
                 if (selected) ImGui.setItemDefaultFocus();
                 ImGui.popID();
@@ -2279,6 +2297,37 @@ public class TimelineWindow {
                 if (!type.canBeCreatedNormally()) {
                     continue;
                 }
+                if (type == LightKeyframeType.INSTANCE) {
+                    if (ImGui.beginMenu(type.name() + "##AddLightMenu")) {
+                        List<LightKeyframeData> sceneLights = IrlLightsCompat.getSceneLights();
+                        for (LightKeyframeData light : sceneLights) {
+                            String itemLabel = light.name + (light.isSpot ? " [Spot]" : " [Point]") + "##LT_" + light.uid;
+                            if (ImGui.menuItem(itemLabel)) {
+                                addBoundLightTrack(light);
+                                ImGui.closeCurrentPopup();
+                            }
+                        }
+                        if (!sceneLights.isEmpty()) {
+                            ImGui.separator();
+                        }
+                        if (ImGui.menuItem(I18n.get("flashback.light.create_point") + "##NewPointLT")) {
+                            LightKeyframeData created = IrlLightsCompat.createLight(false);
+                            if (created != null) {
+                                addBoundLightTrack(created);
+                            }
+                            ImGui.closeCurrentPopup();
+                        }
+                        if (ImGui.menuItem(I18n.get("flashback.light.create_spot") + "##NewSpotLT")) {
+                            LightKeyframeData created = IrlLightsCompat.createLight(true);
+                            if (created != null) {
+                                addBoundLightTrack(created);
+                            }
+                            ImGui.closeCurrentPopup();
+                        }
+                        ImGui.endMenu();
+                    }
+                    continue;
+                }
                 if (ImGui.selectable(type.name())) {
                     upgradeToSceneWrite();
                     List<EditorSceneHistoryAction> undo = new ArrayList<>();
@@ -2301,6 +2350,24 @@ public class TimelineWindow {
         }
     }
 
+    private static void addBoundLightTrack(LightKeyframeData light) {
+        upgradeToSceneWrite();
+        List<EditorSceneHistoryAction> undo = new ArrayList<>();
+        List<EditorSceneHistoryAction> redo = new ArrayList<>();
+
+        int index = editorScene.keyframeTracks.size();
+        undo.add(new EditorSceneHistoryAction.RemoveTrack(LightKeyframeType.INSTANCE, index));
+        redo.add(new EditorSceneHistoryAction.AddTrack(LightKeyframeType.INSTANCE, index));
+
+        editorScene.push(new EditorSceneHistoryEntry(undo, redo, I18n.get("flashback.create_named_track", light.name)));
+        KeyframeTrack created = editorScene.keyframeTracks.get(index);
+        created.targetLightUid = light.uid;
+        created.customName = light.name;
+        created.customColour = LightKeyframeData.rgbToAbgr(light.r, light.g, light.b);
+        editorState.markDirty();
+        IrlLightsCompat.selectLightByUid(light.uid);
+    }
+
     private static void createNewKeyframe(int trackIndex, int tick, KeyframeType<?> keyframeType, KeyframeTrack keyframeTrack) {
         if (!keyframeType.canBeCreatedNormally()) {
             return;
@@ -2308,7 +2375,7 @@ public class TimelineWindow {
 
         upgradeToSceneWrite();
 
-        Keyframe keyframe = keyframeType.createDirect();
+        Keyframe keyframe = keyframeType.createDirectForTrack(keyframeTrack);
         if (keyframe != null) {
             if (keyframeType == CameraKeyframeType.INSTANCE) {
                 lastKeyframeTrackCameraWasAddedTo = editorScene.keyframeTracks.get(trackIndex);

@@ -14,10 +14,10 @@ import com.moulberry.flashback.exporting.ExportJobQueue;
 import com.moulberry.flashback.state.EditorState;
 import com.moulberry.flashback.state.EditorStateManager;
 import com.moulberry.flashback.editor.ui.ImGuiHelper;
+import com.moulberry.flashback.exporting.AsyncFileDialogs;
 import com.moulberry.flashback.exporting.ExportJob;
 import com.moulberry.flashback.exporting.ExportSettings;
 import com.moulberry.flashback.playback.ReplayServer;
-import com.moulberry.flashback.utils.AsyncFileDialogs;
 import imgui.moulberry90.ImGui;
 import imgui.moulberry90.flag.ImGuiWindowFlags;
 import imgui.moulberry90.type.ImString;
@@ -86,6 +86,9 @@ public class StartExportWindow {
             }
             if (config.internalExport.framerate == null || config.internalExport.framerate.length != 1) {
                 config.internalExport.framerate = new float[]{60};
+            }
+            if (config.internalExport.convergenceSubFrames == null || config.internalExport.convergenceSubFrames.length != 1) {
+                config.internalExport.convergenceSubFrames = new int[]{0};
             }
             if (config.internalExport.audioCodec == null) {
                 config.internalExport.audioCodec = AudioCodec.AAC;
@@ -204,6 +207,27 @@ public class StartExportWindow {
                 ImGui.textWrapped("EXR Sequence is recommended for exporting depth maps. Using " + config.internalExport.container.text() + " may result in reduced precision!");
             }
 
+            if (config.internalExport.convergenceSubFrames == null || config.internalExport.convergenceSubFrames.length != 1) {
+                config.internalExport.convergenceSubFrames = new int[]{0};
+            }
+            ImGui.sliderInt(I18n.get("flashback.convergence_sub_frames"), config.internalExport.convergenceSubFrames, 0, 64);
+            if (config.internalExport.convergenceSubFrames[0] < 0) {
+                config.internalExport.convergenceSubFrames[0] = 0;
+            }
+            ImGuiHelper.tooltip(I18n.get("flashback.convergence_sub_frames_tooltip"));
+
+            boolean canAccumulate = !config.internalExport.depthMap && config.internalExport.convergenceSubFrames[0] > 0;
+            if (!canAccumulate) {
+                ImGui.beginDisabled();
+            }
+            if (ImGui.checkbox(I18n.get("flashback.accumulate_sub_frames"), config.internalExport.accumulateSubFrames)) {
+                config.internalExport.accumulateSubFrames = !config.internalExport.accumulateSubFrames;
+            }
+            if (!canAccumulate) {
+                ImGui.endDisabled();
+            }
+            ImGuiHelper.tooltip(I18n.get("flashback.accumulate_sub_frames_tooltip"));
+
             ImGuiHelper.separatorWithText(I18n.get("flashback.video_options"));
 
             renderVideoOptions(editorState, config);
@@ -246,7 +270,7 @@ public class StartExportWindow {
 
             ImGui.dummy(0, 10 * ReplayUI.getUiScale());
 
-            boolean isFullscreen = Minecraft.getInstance().getWindow().isExclusiveFullscreen();
+            boolean isFullscreen = Minecraft.getInstance().getWindow().isFullscreen();
             if (isFullscreen) {
                 ImGui.separator();
                 ImGui.textWrapped(I18n.get("flashback.export_disable_fullscreen"));
@@ -301,9 +325,6 @@ public class StartExportWindow {
         if (editorState != null && !editorState.replayVisuals.renderSky) {
             if (ImGui.checkbox(I18n.get("flashback.transparent_sky"), config.internalExport.transparentBackground)) {
                 config.internalExport.transparentBackground = !config.internalExport.transparentBackground;
-            }
-            if (config.internalExport.transparentBackground && !Minecraft.getInstance().options.improvedTransparency().get()) {
-                ImGui.textWrapped("It is recommended to enable 'Improved Transparency' in the Minecraft video options");
             }
         } else {
             config.internalExport.transparentBackground = false;
@@ -371,7 +392,6 @@ public class StartExportWindow {
             if (encoderIndexArray[0] != encoderIndex) {
                 config.internalExport.selectedVideoEncoder = encoders[encoderIndexArray[0]];
             }
-
         }
 
         if (config.internalExport.videoCodec != VideoCodec.GIF) {
@@ -464,6 +484,7 @@ public class StartExportWindow {
                     config.internalExport.resolution[0], config.internalExport.resolution[1], start, end,
                     config.internalExport.projection, config.internalExport.orthographicZoom[0],
                     Math.max(1, config.internalExport.framerate[0]), config.internalExport.resetRng, config.internalExport.depthMap,
+                    Math.max(0, config.internalExport.convergenceSubFrames[0]), config.internalExport.accumulateSubFrames,
                     config.internalExport.container, useVideoCodec, encoder, numBitrate, transparent, config.internalExport.ssaa, config.internalExport.noGui,
                     config.internalExport.stereoAudio, useAudioCodec,
                     path, ImGuiHelper.getString(pngSequenceFormat));

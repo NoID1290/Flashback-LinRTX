@@ -18,14 +18,14 @@ public class MixinIrisSystemTimeUniforms {
     public void getFrameTimeCounter(CallbackInfoReturnable<Float> cir) {
         if (Flashback.isExporting()) {
             double currentTick = Flashback.EXPORT_JOB.getCurrentTickDouble();
-            cir.setReturnValue((float)(currentTick / 20));
+            cir.setReturnValue((float) (currentTick / 20.0));
         }
     }
 
     @Inject(method = "getLastFrameTime", at = @At("HEAD"), require = 0, cancellable = true)
     public void getLastFrameTime(CallbackInfoReturnable<Float> cir) {
         if (Flashback.isExporting()) {
-            cir.setReturnValue((float)(1 / Flashback.EXPORT_JOB.getSettings().framerate()));
+            cir.setReturnValue(Flashback.EXPORT_JOB.getSubFrameDeltaSeconds());
         }
     }
 

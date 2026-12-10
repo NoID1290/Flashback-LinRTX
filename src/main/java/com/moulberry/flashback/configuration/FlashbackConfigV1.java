@@ -323,6 +323,8 @@ public class FlashbackConfigV1 {
         public boolean ssaa = false;
         public boolean noGui = false;
         public boolean depthMap = false;
+        public int[] convergenceSubFrames = new int[]{0};
+        public boolean accumulateSubFrames = false;
 
         public VideoContainer container = null;
         public VideoCodec videoCodec = null;

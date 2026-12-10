@@ -2,6 +2,7 @@ package com.moulberry.flashback.keyframe;
 
 import com.moulberry.flashback.keyframe.change.KeyframeChange;
 import com.moulberry.flashback.keyframe.handler.KeyframeHandler;
+import com.moulberry.flashback.state.KeyframeTrack;
 import org.jetbrains.annotations.Nullable;
 
 import java.util.TreeMap;
@@ -14,6 +15,9 @@ public interface KeyframeType<T extends Keyframe> {
     String name();
     String id();
     @Nullable T createDirect();
+    default @Nullable T createDirectForTrack(KeyframeTrack track) {
+        return createDirect();
+    }
     @Nullable KeyframeCreatePopup<T> createPopup();
 
     @Nullable Class<? extends KeyframeChange> keyframeChangeType();
@@ -35,6 +39,9 @@ public interface KeyframeType<T extends Keyframe> {
         return true;
     }
     default boolean allowApplyingDuplicateKeyframeChanges() {
+        return false;
+    }
+    default boolean clampOutsideRange() {
         return false;
     }
     default boolean cullKeyframesInTimelineToTheLeft() {

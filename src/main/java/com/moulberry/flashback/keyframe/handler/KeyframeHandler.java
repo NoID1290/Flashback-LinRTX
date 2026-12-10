@@ -1,5 +1,7 @@
 package com.moulberry.flashback.keyframe.handler;
 
+import com.moulberry.flashback.compat.irlights.GlobalLightSettingsData;
+import com.moulberry.flashback.compat.irlights.LightKeyframeData;
 import com.moulberry.flashback.keyframe.KeyframeType;
 import com.moulberry.flashback.keyframe.change.KeyframeChange;
 import net.minecraft.client.Minecraft;
@@ -37,6 +39,12 @@ public interface KeyframeHandler {
     }
 
     default void applyCameraShake(float frequencyX, float amplitudeX, float frequencyY, float amplitudeY) {
+    }
+
+    default void applyLight(LightKeyframeData data) {
+    }
+
+    default void applyLightGlobals(GlobalLightSettingsData data) {
     }
 
 

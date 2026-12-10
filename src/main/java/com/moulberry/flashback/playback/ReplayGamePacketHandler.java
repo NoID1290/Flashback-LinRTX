@@ -83,13 +83,20 @@ import net.minecraft.world.phys.Vec3;
 import org.jetbrains.annotations.Nullable;
 
 import java.util.*;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ConcurrentLinkedQueue;
+import java.util.concurrent.locks.LockSupport;
+import java.util.function.BooleanSupplier;
 
 public class ReplayGamePacketHandler implements ClientGamePacketListener {
+
+    private static final long LIGHT_SYNC_TIMEOUT_NANOS = 2_000_000_000L;
 
     private final BlockState FALLBACK_BLOCK_STATE = Blocks.VOID_AIR.defaultBlockState();
     private final ReplayServer replayServer;
     private final Map<UUID, PlayerInfo> playerInfoMap = new HashMap<>();
     private Int2ObjectMap<Entity> pendingEntities = new Int2ObjectOpenHashMap<>();
+    private final ConcurrentLinkedQueue<CompletableFuture<Void>> pendingLightUpdates = new ConcurrentLinkedQueue<>();
     private ResourceKey<Level> currentDimension = null;
     public int localPlayerId = -1;
     public LongSet forceSendChunksDueToMovingPistonShenanigans = new LongOpenHashSet();
@@ -100,6 +107,46 @@ public class ReplayGamePacketHandler implements ClientGamePacketListener {
 
     public void clearDataForPlayingSnapshot() {
         this.playerInfoMap.clear();
+        this.pendingLightUpdates.clear();
+    }
+
+    /**
+     * Waits (with a bounded timeout) for all server-side asynchronous {@link ThreadedLevelLightEngine}
+     * updates triggered during this tick to finish and send their {@link ClientboundLightUpdatePacket}s.
+     * Pumping server tasks avoids any deadlock if light callbacks interact with the server event loop.
+     */
+    public void waitForPendingLightUpdates(@Nullable BooleanSupplier taskPumper) {
+        this.pendingLightUpdates.removeIf(CompletableFuture::isDone);
+        if (this.pendingLightUpdates.isEmpty()) {
+            return;
+        }
+
+        long deadline = System.nanoTime() + LIGHT_SYNC_TIMEOUT_NANOS;
+        while (!this.pendingLightUpdates.isEmpty()) {
+            LevelLightEngine lightEngine = this.level().getChunkSource().getLightEngine();
+            if (lightEngine instanceof ThreadedLevelLightEngine threadedLightEngine) {
+                threadedLightEngine.tryScheduleUpdate();
+            }
+
+            if (taskPumper != null) {
+                while (taskPumper.getAsBoolean()) {
+                    // Pump pending server tasks while light worker finishes
+                }
+            }
+
+            this.pendingLightUpdates.removeIf(CompletableFuture::isDone);
+            if (this.pendingLightUpdates.isEmpty()) {
+                return;
+            }
+
+            if (System.nanoTime() >= deadline) {
+                Flashback.LOGGER.warn("Timed out waiting for {} replay server light update(s)", this.pendingLightUpdates.size());
+                this.pendingLightUpdates.clear();
+                return;
+            }
+
+            LockSupport.parkNanos("waiting for replay server light updates", 200_000L);
+        }
     }
 
     private void forward(Packet<?> packet) {
@@ -295,16 +342,6 @@ public class ReplayGamePacketHandler implements ClientGamePacketListener {
     public void handleHurtAnimation(ClientboundHurtAnimationPacket clientboundHurtAnimationPacket) {
         Entity entity = this.level().getEntity(clientboundHurtAnimationPacket.id());
         forward(entity, clientboundHurtAnimationPacket);
-    }
-
-    @Override
-    public void handleSwingAnimation(ClientboundSwingAnimationPacket packet) {
-        Entity entity = this.getEntityOrPending(packet.entityId());
-        if (!(entity instanceof LivingEntity livingEntity)) {
-            return;
-        }
-
-        livingEntity.swing(packet.hand(), packet.animation(), false);
     }
 
     @Override
@@ -518,7 +555,7 @@ public class ReplayGamePacketHandler implements ClientGamePacketListener {
             return;
         }
 
-        Vec3 position = clientboundEntityPositionSyncPacket.position().endPosition();
+        Vec3 position = clientboundEntityPositionSyncPacket.values().position();
         entity.setPos(position);
         entity.setOnGround(clientboundEntityPositionSyncPacket.onGround());
     }
@@ -543,13 +580,8 @@ public class ReplayGamePacketHandler implements ClientGamePacketListener {
     @Override
     public void handleExplosion(ClientboundExplodePacket e) {
         ClientboundExplodePacket withoutKnockback = new ClientboundExplodePacket(e.center(), e.radius(), e.blockCount(),
-                Optional.empty(), e.explosionParticle(), e.explosionSound(), e.blockParticles(), e.playSound());
+                Optional.empty(), e.explosionParticle(), e.explosionSound(), e.blockParticles());
         forward(withoutKnockback);
-    }
-
-    @Override
-    public void handleAddTransientBlockPacket(ClientboundAddTransientBlockPacket packet) {
-        forward(packet);
     }
 
     @Override
@@ -592,24 +624,25 @@ public class ReplayGamePacketHandler implements ClientGamePacketListener {
 
     @Override
     public void handleLevelChunkWithLight(ClientboundLevelChunkWithLightPacket levelChunkWithLightPacket) {
-        int x = levelChunkWithLightPacket.x();
-        int z = levelChunkWithLightPacket.z();
+        int x = levelChunkWithLightPacket.getX();
+        int z = levelChunkWithLightPacket.getZ();
 
         LevelLightEngine levelLightEngine = this.level().getChunkSource().getLightEngine();
         LevelChunk chunk = this.level().getChunk(x, z);
 
-        var chunkData = levelChunkWithLightPacket.chunkData();
+        var chunkData = levelChunkWithLightPacket.getChunkData();
 
-        chunk.replaceWithPacketData(x, z, chunkData);
+        chunk.replaceWithPacketData(chunkData.getReadBuffer(), chunkData.getHeightmaps(), chunkData.getBlockEntitiesTagsConsumer(x, z));
 
-        var lightData = levelChunkWithLightPacket.lightData();
+
+        var lightData = levelChunkWithLightPacket.getLightData();
         if (FabricLoader.getInstance().isModLoaded("starlight")) {
             chunk.setLightCorrect(false);
             try {
                 var blockNibbles = StarLightEngine.getFilledEmptyLight(this.level());
                 var skyNibbles = StarLightEngine.getFilledEmptyLight(this.level());
-                extractStarlightData(levelLightEngine, lightData.blockYMask(), lightData.emptyBlockYMask(), lightData.blockUpdates().iterator(), blockNibbles);
-                extractStarlightData(levelLightEngine, lightData.skyYMask(), lightData.emptySkyYMask(), lightData.skyUpdates().iterator(), skyNibbles);
+                extractStarlightData(levelLightEngine, lightData.getBlockYMask(), lightData.getEmptyBlockYMask(), lightData.getBlockUpdates().iterator(), blockNibbles);
+                extractStarlightData(levelLightEngine, lightData.getSkyYMask(), lightData.getEmptySkyYMask(), lightData.getSkyUpdates().iterator(), skyNibbles);
                 ((ExtendedChunk)chunk).setBlockNibbles(blockNibbles);
                 ((ExtendedChunk)chunk).setSkyNibbles(skyNibbles);
             } catch (Exception e) {
@@ -645,35 +678,58 @@ public class ReplayGamePacketHandler implements ClientGamePacketListener {
     private void applyLightData(LevelLightEngine levelLightEngine, int x, int z, ClientboundLightUpdatePacketData clientboundLightUpdatePacketData) {
         levelLightEngine.retainData(new ChunkPos(x, z), true);
 
-        BitSet skyYMask = clientboundLightUpdatePacketData.skyYMask();
-        BitSet emptySkyYMask = clientboundLightUpdatePacketData.emptySkyYMask();
-        Iterator<byte[]> iterator = clientboundLightUpdatePacketData.skyUpdates().iterator();
+        BitSet skyYMask = clientboundLightUpdatePacketData.getSkyYMask();
+        BitSet emptySkyYMask = clientboundLightUpdatePacketData.getEmptySkyYMask();
+        Iterator<byte[]> iterator = clientboundLightUpdatePacketData.getSkyUpdates().iterator();
         this.readSectionList(x, z, levelLightEngine, LightLayer.SKY, skyYMask, emptySkyYMask, iterator);
 
-        BitSet blockYMask = clientboundLightUpdatePacketData.blockYMask();
-        BitSet emptyBlockYMask = clientboundLightUpdatePacketData.emptyBlockYMask();
-        Iterator<byte[]> iterator2 = clientboundLightUpdatePacketData.blockUpdates().iterator();
+        BitSet blockYMask = clientboundLightUpdatePacketData.getBlockYMask();
+        BitSet emptyBlockYMask = clientboundLightUpdatePacketData.getEmptyBlockYMask();
+        Iterator<byte[]> iterator2 = clientboundLightUpdatePacketData.getBlockUpdates().iterator();
         this.readSectionList(x, z, levelLightEngine, LightLayer.BLOCK, blockYMask, emptyBlockYMask, iterator2);
 
-        ((ThreadedLevelLightEngineExt)levelLightEngine).flashback$submitPost(x, z, () -> {
-            // Initialize light
-            LevelChunk chunkAccess = this.level().getChunk(x, z);
-            chunkAccess.initializeLightSources();
-            boolean isLightCorrect = chunkAccess.getPersistedStatus().isOrAfter(ChunkStatus.LIGHT) && chunkAccess.isLightCorrect();
-            ((ThreadedLevelLightEngine)levelLightEngine).initializeLight(chunkAccess, isLightCorrect).thenRun(() -> {
-                // Send light data
-                LevelChunk chunkAccess2 = this.level().getChunk(x, z);
-                chunkAccess2.setLightCorrect(true);
+        CompletableFuture<Void> lightDone = new CompletableFuture<>();
+        this.pendingLightUpdates.add(lightDone);
 
-                ChunkPos chunkPos = new ChunkPos(x, z);
-                var lightPacket = new ClientboundLightUpdatePacket(chunkPos, levelLightEngine, null, null);
-                for (ServerPlayer serverPlayer : this.replayServer.getReplayViewers()) {
-                    if (serverPlayer.getChunkTrackingView().contains(chunkPos)) {
-                        serverPlayer.connection.send(lightPacket);
+        ((ThreadedLevelLightEngineExt)levelLightEngine).flashback$submitPost(x, z, () -> {
+            try {
+                // Initialize light
+                LevelChunk chunkAccess = this.level().getChunk(x, z);
+                chunkAccess.initializeLightSources();
+                boolean isLightCorrect = chunkAccess.getPersistedStatus().isOrAfter(ChunkStatus.LIGHT) && chunkAccess.isLightCorrect();
+                ThreadedLevelLightEngine threadedLightEngine = (ThreadedLevelLightEngine) levelLightEngine;
+                threadedLightEngine.initializeLight(chunkAccess, isLightCorrect).whenComplete((ignored, error) -> {
+                    try {
+                        if (error != null) {
+                            Flashback.LOGGER.error("Error while initializing replay chunk light at ({}, {})", x, z, error);
+                            return;
+                        }
+                        // Send light data
+                        LevelChunk chunkAccess2 = this.level().getChunk(x, z);
+                        chunkAccess2.setLightCorrect(true);
+
+                        ChunkPos chunkPos = new ChunkPos(x, z);
+                        var lightPacket = new ClientboundLightUpdatePacket(chunkPos, levelLightEngine, null, null);
+                        for (ServerPlayer serverPlayer : this.replayServer.getReplayViewers()) {
+                            if (serverPlayer.getChunkTrackingView().contains(chunkPos)) {
+                                serverPlayer.connection.send(lightPacket);
+                            }
+                        }
+                    } finally {
+                        lightDone.complete(null);
                     }
-                }
-            });
+                });
+                // Schedule the second light pass immediately rather than waiting for the next server tick
+                threadedLightEngine.tryScheduleUpdate();
+            } catch (Throwable t) {
+                lightDone.completeExceptionally(t);
+                throw t;
+            }
         });
+
+        if (levelLightEngine instanceof ThreadedLevelLightEngine threadedLightEngine) {
+            threadedLightEngine.tryScheduleUpdate();
+        }
     }
 
     private void readSectionList(int x, int z, LevelLightEngine levelLightEngine, LightLayer lightLayer, BitSet yMask, BitSet emptyYMask, Iterator<byte[]> iterator) {
@@ -936,10 +992,10 @@ public class ReplayGamePacketHandler implements ClientGamePacketListener {
     @Override
     public void handleParticleEvent(ClientboundLevelParticlesPacket clientboundLevelParticlesPacket) {
         for (ServerPlayer viewer : this.replayServer.getReplayViewers()) {
-            boolean overrideLimiter = clientboundLevelParticlesPacket.overrideLimiter();
-            double x = clientboundLevelParticlesPacket.x();
-            double y = clientboundLevelParticlesPacket.y();
-            double z = clientboundLevelParticlesPacket.z();
+            boolean overrideLimiter = clientboundLevelParticlesPacket.isOverrideLimiter();
+            double x = clientboundLevelParticlesPacket.getX();
+            double y = clientboundLevelParticlesPacket.getY();
+            double z = clientboundLevelParticlesPacket.getZ();
             this.level().sendParticles(viewer, overrideLimiter, x, y, z, clientboundLevelParticlesPacket);
         }
     }
@@ -1000,7 +1056,7 @@ public class ReplayGamePacketHandler implements ClientGamePacketListener {
     @Override
     public void handleRemoveEntities(ClientboundRemoveEntitiesPacket clientboundRemoveEntitiesPacket) {
         IntList forwardRemoveUnknown = new IntArrayList();
-        clientboundRemoveEntitiesPacket.entityIds().forEach(i -> {
+        clientboundRemoveEntitiesPacket.getEntityIds().forEach(i -> {
             Entity entity = this.level().getEntity(i);
             if (entity == null) {
                 forwardRemoveUnknown.add(i);
@@ -1461,11 +1517,11 @@ public class ReplayGamePacketHandler implements ClientGamePacketListener {
         if (player instanceof Player) {
             Entity vehicle = player.getRootVehicle();
             if (vehicle != player) {
-                double x = clientboundMoveVehiclePacket.movingTo().position().x;
-                double y = clientboundMoveVehiclePacket.movingTo().position().y;
-                double z = clientboundMoveVehiclePacket.movingTo().position().z;
-                float yaw = clientboundMoveVehiclePacket.movingTo().yRot();
-                float pitch = clientboundMoveVehiclePacket.movingTo().xRot();
+                double x = clientboundMoveVehiclePacket.position().x;
+                double y = clientboundMoveVehiclePacket.position().y;
+                double z = clientboundMoveVehiclePacket.position().z;
+                float yaw = clientboundMoveVehiclePacket.yRot();
+                float pitch = clientboundMoveVehiclePacket.xRot();
                 vehicle.snapTo(x, y, z, yaw, pitch);
             }
         }
@@ -1524,13 +1580,13 @@ public class ReplayGamePacketHandler implements ClientGamePacketListener {
 
     @Override
     public void handleLightUpdatePacket(ClientboundLightUpdatePacket clientboundLightUpdatePacket) {
-        int x = clientboundLightUpdatePacket.x();
-        int z = clientboundLightUpdatePacket.z();
+        int x = clientboundLightUpdatePacket.getX();
+        int z = clientboundLightUpdatePacket.getZ();
 
         LevelLightEngine levelLightEngine = this.level().getChunkSource().getLightEngine();
         LevelChunk chunk = this.level().getChunk(x, z);
 
-        var lightData = clientboundLightUpdatePacket.lightData();
+        var lightData = clientboundLightUpdatePacket.getLightData();
         this.applyLightData(levelLightEngine, x, z, lightData);
 
         chunk.markUnsaved();
@@ -1682,8 +1738,8 @@ public class ReplayGamePacketHandler implements ClientGamePacketListener {
 
     @Override
     public void handleUpdateTags(ClientboundUpdateTagsPacket clientboundUpdateTagsPacket) {
-        List<Registry.PendingTags<?>> list = new ArrayList<>(clientboundUpdateTagsPacket.tags().size());
-        clientboundUpdateTagsPacket.tags().forEach((resourceKey, networkPayload) -> {
+        List<Registry.PendingTags<?>> list = new ArrayList<>(clientboundUpdateTagsPacket.getTags().size());
+        clientboundUpdateTagsPacket.getTags().forEach((resourceKey, networkPayload) -> {
             var registry = this.replayServer.registryAccess().lookupOrThrow(resourceKey);
             list.add(registry.prepareTagReload(networkPayload.resolve(registry)));
         });
@@ -1765,10 +1821,6 @@ public class ReplayGamePacketHandler implements ClientGamePacketListener {
 
     @Override
     public void handleLowDiskSpaceWarning(ClientboundLowDiskSpaceWarningPacket packet) {
-    }
-
-    @Override
-    public void handlePostEffects(ClientboundPostEffectsPacket packet) {
     }
 
     @Override

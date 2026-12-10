@@ -15,14 +15,22 @@ import java.util.function.Consumer;
 
 public abstract class Keyframe {
 
-    private InterpolationType interpolationType = InterpolationType.getDefault();
+    private InterpolationType interpolationType;
+
+    protected Keyframe() {
+        this.interpolationType = InterpolationType.getDefault();
+    }
+
+    protected Keyframe(InterpolationType interpolationType) {
+        this.interpolationType = interpolationType != null ? interpolationType : InterpolationType.getDefault();
+    }
 
     public InterpolationType interpolationType() {
         return interpolationType;
     }
 
     public void interpolationType(InterpolationType interpolationType) {
-        this.interpolationType = Objects.requireNonNullElse(interpolationType, InterpolationType.getDefault());
+        this.interpolationType = interpolationType != null ? interpolationType : InterpolationType.getDefault();
     }
 
     public abstract KeyframeType<?> keyframeType();
@@ -108,6 +116,8 @@ public abstract class Keyframe {
                 case "camera_shake" -> context.deserialize(json, CameraShakeKeyframe.class);
                 case "block_override" -> context.deserialize(json, BlockOverrideKeyframe.class);
                 case "audio" -> context.deserialize(json, AudioKeyframe.class);
+                case "irl_light" -> context.deserialize(json, LightKeyframe.class);
+                case "irl_light_globals" -> context.deserialize(json, LightGlobalsKeyframe.class);
                 default -> throw new IllegalStateException("Unknown keyframe type: " + type);
             };
             keyframe.interpolationType(context.deserialize(jsonObject.get("interpolation_type"), InterpolationType.class));
@@ -153,6 +163,14 @@ public abstract class Keyframe {
                 case AudioKeyframe audioKeyframe -> {
                     jsonObject = (JsonObject) context.serialize(audioKeyframe);
                     jsonObject.addProperty("type", "audio");
+                }
+                case LightKeyframe lightKeyframe -> {
+                    jsonObject = (JsonObject) context.serialize(lightKeyframe);
+                    jsonObject.addProperty("type", "irl_light");
+                }
+                case LightGlobalsKeyframe lightGlobalsKeyframe -> {
+                    jsonObject = (JsonObject) context.serialize(lightGlobalsKeyframe);
+                    jsonObject.addProperty("type", "irl_light_globals");
                 }
                 default -> throw new IllegalStateException("Unknown keyframe type: " + src.getClass());
             }

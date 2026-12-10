@@ -76,7 +76,7 @@ public abstract class MixinWindow implements WindowExt {
             this.overrideFramebufferHeight = -1;
         }
 
-        if (callFramebufferSizeChanged && lastWidth != this.overrideFramebufferWidth && lastHeight != this.overrideFramebufferHeight) {
+        if (callFramebufferSizeChanged && (lastWidth != this.overrideFramebufferWidth || lastHeight != this.overrideFramebufferHeight)) {
             this.eventHandler.framebufferSizeChanged();
         }
     }
@@ -108,6 +108,13 @@ public abstract class MixinWindow implements WindowExt {
     public void getScreenHeight(CallbackInfoReturnable<Integer> cir) {
         if (ReplayUI.shouldModifyViewport()) {
             cir.setReturnValue(ReplayUI.getNewGameHeight(1));
+        }
+    }
+
+    @Inject(method = "onResize", at=@At("HEAD"), cancellable = true)
+    public void onResize(long l, int i, int j, CallbackInfo ci) {
+        if (l != this.handle) {
+            ci.cancel();
         }
     }
 

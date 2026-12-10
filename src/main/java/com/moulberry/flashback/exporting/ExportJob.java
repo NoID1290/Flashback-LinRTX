@@ -1,21 +1,20 @@
 package com.moulberry.flashback.exporting;
 
-import com.mojang.blaze3d.Blaze3D;
 import com.mojang.blaze3d.ProjectionType;
+import com.mojang.blaze3d.buffers.GpuBuffer;
 import com.mojang.blaze3d.pipeline.RenderTarget;
 import com.mojang.blaze3d.platform.NativeImage;
 import com.mojang.blaze3d.platform.Window;
+import com.mojang.blaze3d.systems.GpuSurface;
 import com.mojang.blaze3d.systems.RenderSystem;
+import com.mojang.blaze3d.systems.SurfaceException;
 import com.mojang.blaze3d.vertex.BufferBuilder;
 import com.mojang.blaze3d.vertex.ByteBufferBuilder;
 import com.mojang.blaze3d.vertex.MeshData;
-import com.mojang.renderpearl.api.buffers.GpuBuffer;
-import com.mojang.renderpearl.api.commands.RenderPass;
-import com.mojang.renderpearl.api.device.GpuSurface;
-import com.mojang.renderpearl.api.device.SurfaceException;
 import com.moulberry.flashback.*;
 import com.moulberry.flashback.combo_options.ExportProjection;
 import com.moulberry.flashback.combo_options.VideoContainer;
+import com.moulberry.flashback.compat.irlights.IrlLightsCompat;
 import com.moulberry.flashback.editor.ui.ReplayUI;
 import com.moulberry.flashback.editor.ui.windows.ExportDoneWindow;
 import com.moulberry.flashback.exporting.taskbar.TaskbarManager;
@@ -27,20 +26,17 @@ import com.moulberry.flashback.keyframe.handler.TickrateKeyframeCapture;
 import com.moulberry.flashback.sound.FlashbackAudioManager;
 import com.moulberry.flashback.state.EditorState;
 import com.moulberry.flashback.playback.ReplayServer;
-import com.moulberry.flashback.utils.FramebufferUtils;
-import com.moulberry.flashback.utils.InputHelper;
-import com.moulberry.flashback.utils.WindowSizeTracker;
 import com.moulberry.flashback.visuals.AccurateEntityPositionHandler;
 import com.moulberry.flashback.visuals.FlashbackDrawBuffer;
-import imgui.moulberry90.flag.ImGuiKey;
-import imgui.moulberry90.flag.ImGuiMouseButton;
 import net.minecraft.ChatFormatting;
 import net.minecraft.client.gui.font.TextRenderable;
 import net.minecraft.client.renderer.Projection;
 import net.minecraft.client.renderer.ProjectionMatrixBuffer;
+import net.minecraft.client.renderer.rendertype.OutputTarget;
 import net.minecraft.client.renderer.rendertype.PreparedRenderType;
 import net.minecraft.client.renderer.rendertype.RenderType;
 import net.minecraft.util.LightCoordsUtil;
+import net.minecraft.util.Util;
 import net.minecraft.client.Camera;
 import net.minecraft.client.DeltaTracker;
 import net.minecraft.client.Minecraft;
@@ -53,15 +49,15 @@ import net.minecraft.sounds.SoundEvents;
 import net.minecraft.world.entity.Entity;
 import net.minecraft.world.entity.LivingEntity;
 import net.minecraft.world.phys.Vec3;
+import org.jetbrains.annotations.Nullable;
 import org.joml.Matrix4f;
 import org.joml.Vector4f;
+import org.lwjgl.glfw.GLFW;
 import org.lwjgl.openal.SOFTLoopback;
 
 import java.io.IOException;
 import java.math.BigDecimal;
 import java.math.MathContext;
-import java.net.URI;
-import java.net.URISyntaxException;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.nio.FloatBuffer;
@@ -74,6 +70,7 @@ import java.util.concurrent.locks.LockSupport;
 
 public class ExportJob {
 
+    public static final int INITIAL_WARMUP_TARGET_FRAMES = 60;
     private static final Vector4f EMPTY_CLEAR_COLOUR = new Vector4f(0);
 
     private final ExportSettings settings;
@@ -96,7 +93,14 @@ public class ExportJob {
     private long encodeTimeNanos = 0;
     private boolean patreonLinkClicked = false;
 
+    // Preserved field name/type for backward compatibility with external mod mixins/reflection (e.g. LinRTX-MC)
     private int extraDummyFrames = 0;
+
+    private volatile boolean warmupFrame = false;
+    private volatile int currentExportFrameIndex = 0;
+    private volatile int totalExportFrames = 0;
+    private volatile int currentSubFrameIndex = 0;
+    private volatile int totalSubFrames = 1;
 
     public int progressCount = 0;
     public int progressOutOf = 0;
@@ -119,6 +123,129 @@ public class ExportJob {
 
     public boolean isRunning() {
         return this.running;
+    }
+
+    /**
+     * Returns {@code true} while rendering initial frame-0 warmup passes before exported frame 0's
+     * convergence sub-frame loop begins.
+     */
+    public boolean isWarmupFrame() {
+        return this.running && this.warmupFrame;
+    }
+
+    /**
+     * Returns {@code true} on sub-frame {@code 0} of an exported frame (the first render after
+     * advancing world time/camera pose from frame {@code K-1} to {@code K}).
+     */
+    public boolean isFirstSubFrame() {
+        return this.running && !this.warmupFrame && this.currentSubFrameIndex == 0;
+    }
+
+    /**
+     * Returns {@code true} on stationary convergence re-render sub-frames ({@code subFrameIndex > 0})
+     * of an exported frame where world time and camera pose are frozen.
+     */
+    public boolean isConvergenceSubFrame() {
+        return this.running && !this.warmupFrame && this.currentSubFrameIndex > 0;
+    }
+
+    /**
+     * Returns {@code true} on the final sub-frame ({@code getCurrentSubFrameIndex() == getTotalSubFrames() - 1})
+     * of an exported frame that will be downloaded/encoded to the output video.
+     */
+    public boolean isFinalExportedSubFrame() {
+        return this.running && !this.warmupFrame && this.currentSubFrameIndex >= this.totalSubFrames - 1;
+    }
+
+    /**
+     * Returns the 0-based sub-frame index within the current exported frame:
+     * {@code 0} for the initial sample and {@code 1..getTotalSubFrames()-1} for stationary convergence passes.
+     */
+    public int getCurrentSubFrameIndex() {
+        return this.currentSubFrameIndex;
+    }
+
+    /**
+     * Returns total rendered samples per exported frame ({@code 1 + getConvergenceSubFrames()}, always {@code >= 1}).
+     */
+    public int getTotalSubFrames() {
+        return Math.max(1, this.totalSubFrames);
+    }
+
+    /**
+     * Returns the effective number of extra stationary convergence sub-frames per exported frame ({@code >= 0}).
+     */
+    public int getConvergenceSubFrames() {
+        return Math.max(0, this.totalSubFrames - 1);
+    }
+
+    /**
+     * Returns the 0-based exported frame index currently being rendered.
+     */
+    public int getExportFrameIndex() {
+        return this.currentExportFrameIndex;
+    }
+
+    /**
+     * Returns the total number of exported frames scheduled for this export job.
+     */
+    public int getTotalExportFrames() {
+        return this.totalExportFrames;
+    }
+
+    /**
+     * Returns the deterministic per-sub-frame delta time in seconds ({@code 1 / (framerate * totalSubFrames)}),
+     * strictly positive so shaders (e.g. auto-exposure, DoF autofocus) integrate exact exported frame time
+     * without dividing by zero.
+     */
+    public float getSubFrameDeltaSeconds() {
+        return computeSubFrameDeltaSeconds(this.settings.framerate(), this.totalSubFrames);
+    }
+
+    public static int resolveEffectiveConvergenceSubFrames(int settingsSubFrames, int configDummyFrames, int externalExtraDummyFrames) {
+        return Math.max(0, Math.max(settingsSubFrames, Math.max(configDummyFrames, externalExtraDummyFrames)));
+    }
+
+    public static int computeInitialWarmupFrames(int convergenceSubFrames) {
+        return Math.max(0, INITIAL_WARMUP_TARGET_FRAMES - Math.max(0, convergenceSubFrames));
+    }
+
+    public static float computeSubFrameDeltaSeconds(double framerate, int totalSubFrames) {
+        double safeFps = Math.max(1.0, framerate);
+        int safeSubFrames = Math.max(1, totalSubFrames);
+        return (float) (1.0 / (safeFps * safeSubFrames));
+    }
+
+    public static float computeSubFrameDeltaTicks(float frameDeltaTicks, int subFrameIndex, boolean warmupFrame, int warmupIndex, boolean hadPriorWarmup) {
+        if (warmupFrame) {
+            return warmupIndex == 0 ? frameDeltaTicks : 0.0f;
+        }
+        if (subFrameIndex == 0 && !hadPriorWarmup) {
+            return frameDeltaTicks;
+        }
+        return 0.0f;
+    }
+
+    /**
+     * Returns {@code true} only when the window swapchain surface actually requires reconfiguration
+     * (unconfigured, suboptimal, or framebuffer dimensions changed). Avoiding redundant
+     * {@link GpuSurface#configure} calls prevents external pipelines (such as LinRTX-MC / DLSS-RR)
+     * from resetting temporal denoising history between exported frames.
+     */
+    public static boolean shouldReconfigureSurface(
+        @Nullable Optional<GpuSurface.Configuration> currentConfig,
+        boolean suboptimal,
+        int width,
+        int height
+    ) {
+        if (width <= 0 || height <= 0) {
+            return false;
+        }
+        if (suboptimal || currentConfig == null || currentConfig.isEmpty()) {
+            return true;
+        }
+        GpuSurface.Configuration cfg = currentConfig.get();
+        return cfg.width() != width || cfg.height() != height;
     }
 
     public void onFinishedServerTick() {
@@ -207,7 +334,14 @@ public class ExportJob {
 
         int oldGuiScale = Minecraft.getInstance().options.guiScale().get();
 
-        this.extraDummyFrames = Flashback.getConfig().exporting.exportRenderDummyFrames;
+        // Populate extraDummyFrames before invoking doExport(...) so external mixins (e.g. LinRTX-MC)
+        // injecting before doExport can inspect or raise it cleanly.
+        this.extraDummyFrames = resolveEffectiveConvergenceSubFrames(
+            this.settings.convergenceSubFrames(),
+            Flashback.getConfig().exporting.exportRenderDummyFrames,
+            0
+        );
+        this.totalSubFrames = 1 + this.extraDummyFrames;
 
         try {
             if (tempFileInfo != null) {
@@ -261,6 +395,11 @@ public class ExportJob {
         } finally {
             this.running = false;
             this.shouldChangeFramebufferSize = false;
+            this.warmupFrame = false;
+            this.currentSubFrameIndex = 0;
+            this.totalSubFrames = 1;
+            this.currentExportFrameIndex = 0;
+            this.totalExportFrames = 0;
 
             if (this.settings.projection() == ExportProjection.CUBE_MAP || this.settings.projection() == ExportProjection.EQUIRECTANGULAR) {
                 Minecraft.getInstance().gameRenderer.mainCamera().disablePanoramicMode();
@@ -342,6 +481,18 @@ public class ExportJob {
         Random random = new Random(1000);
         Random mathRandom = this.settings.resetRng() ? Utils.getInternalMathRandom() : null;
 
+        // Reconcile effective convergence sub-frames after any external mixin (e.g. LinRTX-MC) updated extraDummyFrames
+        int convergenceSubFrames = resolveEffectiveConvergenceSubFrames(
+            this.settings.convergenceSubFrames(),
+            Flashback.getConfig().exporting.exportRenderDummyFrames,
+            this.extraDummyFrames
+        );
+        this.extraDummyFrames = convergenceSubFrames;
+        this.totalSubFrames = 1 + convergenceSubFrames;
+
+        boolean linearAccumulate = this.settings.accumulateSubFrames() && !this.settings.depthMap() && this.totalSubFrames > 1;
+        SubFrameAccumulator subFrameAccumulator = linearAccumulate ? new SubFrameAccumulator() : null;
+
         this.setup(replayServer);
         this.updateRandoms(random, mathRandom);
 
@@ -353,6 +504,7 @@ public class ExportJob {
         ((WindowExt)(Object)Minecraft.getInstance().getWindow()).flashback$updateScaledFramebuffer(true);
 
         List<TickInfo> ticks = calculateTicks(this.settings.editorState(), this.settings.startTick(), this.settings.endTick(), this.settings.framerate());
+        this.totalExportFrames = ticks.size();
 
         int clientTickCount = 0;
 
@@ -361,6 +513,10 @@ public class ExportJob {
         double lastClientTickDouble = 0;
 
         for (int tickIndex = 0; tickIndex < ticks.size(); tickIndex++) {
+            this.currentExportFrameIndex = tickIndex;
+            this.warmupFrame = false;
+            this.currentSubFrameIndex = 0;
+
             TickInfo tickInfo = ticks.get(tickIndex);
             boolean frozen = tickInfo.frozen;
             this.currentTickDouble = tickInfo.serverTick;
@@ -370,7 +526,7 @@ public class ExportJob {
             lastClientTickDouble = tickInfo.clientTick;
             double partialClientTick = tickInfo.clientTick - (int) tickInfo.clientTick;
 
-            // Wait until server is on correct replay tick
+            // Wait until server is on correct replay tick (including pending server light updates)
             long start = System.nanoTime();
             this.setServerTickAndWait(replayServer, targetServerTick, false);
             serverTickTimeNanos += System.nanoTime() - start;
@@ -385,170 +541,191 @@ public class ExportJob {
                 clientTickCount += 1;
             }
 
-            this.updateClientFreeze(frozen);
+            // Always drain queued packets (e.g. light updates, block changes) even on sub-tick frames
+            PerfectFrames.flushClientPacketsAndLighting();
 
-            DeltaTracker.Timer timer = mc.deltaTracker;
-            timer.updateFrozenState(frozen);
-            timer.updatePauseState(false);
-            timer.deltaTicks = deltaTicksFloat;
-            timer.realtimeDeltaTicks = deltaTicksFloat;
-            timer.deltaTickResidual = (float) partialClientTick;
-            timer.pausedDeltaTickResidual = (float) partialClientTick;
+            this.applyFrameState(mc, frozen, deltaTicksFloat, partialClientTick, true);
 
-            AccurateEntityPositionHandler.apply(mc.level, timer);
-
-            // Apply keyframes
-            if (frozen) {
-                FlashbackAudioManager.pauseAll();
-            } else {
-                FlashbackAudioManager.startHandling();
-            }
-            try {
-                KeyframeHandler keyframeHandler = new MinecraftKeyframeHandler(mc);
-                this.settings.editorState().applyKeyframes(keyframeHandler, (float)(this.settings.startTick() + currentTickDouble));
-            } finally {
-                if (!frozen) {
-                    FlashbackAudioManager.finishHandling();
-                }
-            }
-
+            // Wait for any screen/overlay (e.g. resource reload overlay) to clear before settling frame
             long pauseScreenStart = System.currentTimeMillis();
-            int additionalDummyFrames = this.extraDummyFrames;
-            if (tickIndex == 0) {
-                additionalDummyFrames = Math.max(this.extraDummyFrames, 60);
-            }
-            while (mc.gui.overlay() != null || mc.gui.screen() != null || additionalDummyFrames > 0) {
-                boolean overlayOrScreen = mc.gui.overlay() != null || mc.gui.screen() != null;
-                if (overlayOrScreen) {
-                    this.runClientTick(frozen);
-                }
-                if (additionalDummyFrames > 0) {
-                    additionalDummyFrames -= 1;
-                }
+            boolean waitedForOverlay = false;
+            while (mc.gui.overlay() != null || mc.gui.screen() != null) {
+                waitedForOverlay = true;
+                this.runClientTick(frozen);
 
                 RenderTarget renderTarget = mc.gameRenderer.mainRenderTarget();
                 render(renderTarget, mc.deltaTracker);
+                finishHiddenFrame();
+                finishFrame(renderTarget, new ArrayList<>(List.of("Waiting for overlay to disappear")), true, false, false);
 
-                if (overlayOrScreen) {
-                    finishFrame(renderTarget, new ArrayList<>(List.of("Waiting for overlay to disappear")), true, false);
-                } else if (tickIndex == 0) {
-                    finishFrame(renderTarget, new ArrayList<>(List.of("Warming up... " + Math.max(0, 60 - additionalDummyFrames) + "/60")), true, false);
-                } else {
-                    finishHiddenFrame();
+                LockSupport.parkNanos("waiting for pause overlay to disappear", 50_000_000L);
+
+                // Force remove screens/overlays after 5s/15s respectively
+                long currentTime = System.currentTimeMillis();
+                if (pauseScreenStart > currentTime) {
+                    pauseScreenStart = currentTime;
                 }
-
-                if (overlayOrScreen) {
-                    LockSupport.parkNanos("waiting for pause overlay to disappear", 50_000_000L);
-
-                    // Force remove screens/overlays after 5s/15s respectively
-                    long currentTime = System.currentTimeMillis();
-                    if (pauseScreenStart > currentTime) {
-                        pauseScreenStart = currentTime;
-                    }
-                    if (currentTime - pauseScreenStart > 5000) {
-                        mc.gui.setScreen(null);
-                    }
-                    if (currentTime - pauseScreenStart > 15000) {
-                        mc.gui.setOverlay(null);
-                    }
+                if (currentTime - pauseScreenStart > 5000) {
+                    mc.gui.setScreen(null);
                 }
-
-                this.updateClientFreeze(frozen);
-
-                timer.updateFrozenState(frozen);
-                timer.updatePauseState(false);
-                timer.deltaTicks = deltaTicksFloat;
-                timer.realtimeDeltaTicks = deltaTicksFloat;
-                timer.deltaTickResidual = (float) partialClientTick;
-                timer.pausedDeltaTickResidual = (float) partialClientTick;
+                if (currentTime - pauseScreenStart > 15000) {
+                    mc.gui.setOverlay(null);
+                }
+            }
+            if (waitedForOverlay) {
+                PerfectFrames.flushClientPacketsAndLighting();
+                this.applyFrameState(mc, frozen, deltaTicksFloat, partialClientTick, false);
             }
 
-            RenderTarget renderTarget = Minecraft.getInstance().gameRenderer.mainRenderTarget();
+            // Synchronize packets, client light updates, chunk section uploads, and skins BEFORE
+            // any warmup or convergence sub-frame so sub-frame 0 sees settled geometry & lighting.
+            PerfectFrames.waitUntilFrameReady();
 
+            RenderTarget renderTarget = mc.gameRenderer.mainRenderTarget();
+
+            // Initial frame-0 warmup pass (settles shader auto-exposure, BVH/chunks, temporal buffers)
+            int warmupCount = (tickIndex == 0) ? computeInitialWarmupFrames(convergenceSubFrames) : 0;
+            if (warmupCount > 0) {
+                this.warmupFrame = true;
+                for (int warmupIndex = 0; warmupIndex < warmupCount; warmupIndex++) {
+                    this.currentSubFrameIndex = 0;
+                    float subDeltaTicks = computeSubFrameDeltaTicks(deltaTicksFloat, 0, true, warmupIndex, false);
+                    this.configureDeltaTracker(mc, frozen, subDeltaTicks, partialClientTick);
+
+                    render(renderTarget, mc.deltaTracker);
+                    finishHiddenFrame();
+
+                    boolean showWarmup = (warmupIndex == warmupCount - 1) || (System.currentTimeMillis() - this.lastRenderMillis > 100L);
+                    if (showWarmup) {
+                        finishFrame(renderTarget, new ArrayList<>(List.of("Warming up... " + (warmupIndex + 1) + "/" + warmupCount)), true, false, false);
+                    }
+                }
+                this.warmupFrame = false;
+            }
+
+            boolean hadPriorWarmup = warmupCount > 0;
             ExportProjection projection = this.settings.projection();
 
             if (projection == ExportProjection.CUBE_MAP || projection == ExportProjection.EQUIRECTANGULAR) {
                 var player = mc.player;
 
-                for (int i = 0; i < 6; i++) {
-                    if (i < 4) {
-                        player.setYRot(90.0f * i - 90.0f);
-                        player.setXRot(0.0f);
-                    } else if (i == 4) {
-                        player.setYRot(0.0f);
-                        player.setXRot(-90.0f);
-                    } else if (i == 5) {
-                        player.setYRot(0.0f);
-                        player.setXRot(90.0f);
-                    }
-                    player.setOldRot();
+                if (linearAccumulate) {
+                    ImageFrame[] faceFrames = new ImageFrame[6];
+                    FloatBuffer firstFaceAudio = null;
+                    for (int i = 0; i < 6; i++) {
+                        setCubeFaceRotation(player, i);
+                        subFrameAccumulator.reset();
 
-                    SaveableFramebuffer saveable = downloader.take();
-                    if (this.settings.depthMap()) {
-                        this.saveDepthAfterLevel = () -> {
-                            downloader.startDepthDownload(renderTarget, saveable);
-                        };
-                    }
+                        for (int subFrame = 0; subFrame < this.totalSubFrames; subFrame++) {
+                            this.currentSubFrameIndex = subFrame;
+                            float subDeltaTicks = computeSubFrameDeltaTicks(deltaTicksFloat, subFrame, false, 0, hadPriorWarmup || i > 0);
+                            this.configureDeltaTracker(mc, frozen, subDeltaTicks, partialClientTick);
 
-                    // Perform rendering
-                    PerfectFrames.waitUntilFrameReady();
+                            start = System.nanoTime();
+                            render(renderTarget, mc.deltaTracker);
+                            finishHiddenFrame();
+                            renderTimeNanos += System.nanoTime() - start;
+
+                            ImageFrame sample = captureImmediateFrame(renderTarget, downloader, this.settings.ssaa());
+                            if (sample != null) {
+                                try {
+                                    subFrameAccumulator.accumulate(sample);
+                                } finally {
+                                    sample.close();
+                                }
+                            }
+                        }
+
+                        if (i == 0) {
+                            firstFaceAudio = captureAudioBufferIfNeeded();
+                        }
+                        faceFrames[i] = subFrameAccumulator.resolveToImageFrame();
+                    }
+                    encodeCubeOrEquirectFrames(videoWriter, faceFrames, firstFaceAudio);
+                } else {
+                    for (int i = 0; i < 6; i++) {
+                        setCubeFaceRotation(player, i);
+
+                        SaveableFramebuffer saveable = downloader.take();
+                        for (int subFrame = 0; subFrame < this.totalSubFrames; subFrame++) {
+                            this.currentSubFrameIndex = subFrame;
+                            boolean isFinalSubFrame = (subFrame == this.totalSubFrames - 1);
+                            float subDeltaTicks = computeSubFrameDeltaTicks(deltaTicksFloat, subFrame, false, 0, hadPriorWarmup || i > 0);
+                            this.configureDeltaTracker(mc, frozen, subDeltaTicks, partialClientTick);
+
+                            if (isFinalSubFrame && this.settings.depthMap()) {
+                                this.saveDepthAfterLevel = () -> downloader.startDepthDownload(renderTarget, saveable);
+                            }
+
+                            start = System.nanoTime();
+                            render(renderTarget, mc.deltaTracker);
+                            finishHiddenFrame();
+                            renderTimeNanos += System.nanoTime() - start;
+                        }
+
+                        saveable.audioBuffer = (i == 0) ? captureAudioBufferIfNeeded() : null;
+
+                        if (this.settings.depthMap()) {
+                            this.tryDepthDownload();
+                        } else {
+                            downloader.startDownload(renderTarget, saveable, this.settings.ssaa());
+                        }
+                    }
+                }
+            } else if (linearAccumulate) {
+                subFrameAccumulator.reset();
+                for (int subFrame = 0; subFrame < this.totalSubFrames; subFrame++) {
+                    this.currentSubFrameIndex = subFrame;
+                    float subDeltaTicks = computeSubFrameDeltaTicks(deltaTicksFloat, subFrame, false, 0, hadPriorWarmup);
+                    this.configureDeltaTracker(mc, frozen, subDeltaTicks, partialClientTick);
+
                     start = System.nanoTime();
-                    render(renderTarget, timer);
+                    render(renderTarget, mc.deltaTracker);
                     finishHiddenFrame();
                     renderTimeNanos += System.nanoTime() - start;
 
-                    // Capture audio if necessary
-                    FloatBuffer audioBuffer = null;
-                    if (this.settings.recordAudio() && i == 0) {
-                        long device = Minecraft.getInstance().getSoundManager().soundEngine.library.currentDevice;
-
-                        audioSamples += 48000 / this.settings.framerate();
-                        int renderSamples = (int) audioSamples;
-                        audioSamples -= renderSamples;
-
-                        int channels = this.settings.stereoAudio() ? 2 : 1;
-
-                        audioBuffer = ByteBuffer.allocateDirect(renderSamples * 4 * channels).order(ByteOrder.nativeOrder()).asFloatBuffer();
-                        SOFTLoopback.alcRenderSamplesSOFT(device, audioBuffer, renderSamples);
-                    }
-                    saveable.audioBuffer = audioBuffer;
-
-                    if (this.settings.depthMap()) {
-                        this.tryDepthDownload();
-                    } else {
-                        downloader.startDownload(renderTarget, saveable, this.settings.ssaa());
+                    ImageFrame sample = captureImmediateFrame(renderTarget, downloader, this.settings.ssaa());
+                    if (sample != null) {
+                        try {
+                            subFrameAccumulator.accumulate(sample);
+                        } finally {
+                            sample.close();
+                        }
                     }
                 }
+
+                ImageFrame resolved = subFrameAccumulator.resolveToImageFrame();
+                resolved.audioBuffer = captureAudioBufferIfNeeded();
+                if (!this.settings.transparent()) {
+                    resolved.makeOpaque();
+                }
+                if (this.firstFrame == null) {
+                    this.firstFrame = resolved.toOpaqueRgbaU8NativeImage();
+                }
+                this.writtenFrames += 1;
+
+                long encodeStart = System.nanoTime();
+                videoWriter.encode(resolved);
+                encodeTimeNanos += System.nanoTime() - encodeStart;
             } else {
                 SaveableFramebuffer saveable = downloader.take();
-                if (this.settings.depthMap()) {
-                    this.saveDepthAfterLevel = () -> {
-                        downloader.startDepthDownload(renderTarget, saveable);
-                    };
+                for (int subFrame = 0; subFrame < this.totalSubFrames; subFrame++) {
+                    this.currentSubFrameIndex = subFrame;
+                    boolean isFinalSubFrame = (subFrame == this.totalSubFrames - 1);
+                    float subDeltaTicks = computeSubFrameDeltaTicks(deltaTicksFloat, subFrame, false, 0, hadPriorWarmup);
+                    this.configureDeltaTracker(mc, frozen, subDeltaTicks, partialClientTick);
+
+                    if (isFinalSubFrame && this.settings.depthMap()) {
+                        this.saveDepthAfterLevel = () -> downloader.startDepthDownload(renderTarget, saveable);
+                    }
+
+                    start = System.nanoTime();
+                    render(renderTarget, mc.deltaTracker);
+                    finishHiddenFrame();
+                    renderTimeNanos += System.nanoTime() - start;
                 }
 
-                // Perform rendering
-                PerfectFrames.waitUntilFrameReady();
-                start = System.nanoTime();
-                render(renderTarget, timer);
-                finishHiddenFrame();
-                renderTimeNanos += System.nanoTime() - start;
-
-                // Capture audio if necessary
-                FloatBuffer audioBuffer = null;
-                if (this.settings.recordAudio()) {
-                    long device = Minecraft.getInstance().getSoundManager().soundEngine.library.currentDevice;
-
-                    audioSamples += 48000 / this.settings.framerate();
-                    int renderSamples = (int) audioSamples;
-                    audioSamples -= renderSamples;
-
-                    int channels = this.settings.stereoAudio() ? 2 : 1;
-
-                    audioBuffer = ByteBuffer.allocateDirect(renderSamples * 4 * channels).order(ByteOrder.nativeOrder()).asFloatBuffer();
-                    SOFTLoopback.alcRenderSamplesSOFT(device, audioBuffer, renderSamples);
-                }
-                saveable.audioBuffer = audioBuffer;
+                saveable.audioBuffer = captureAudioBufferIfNeeded();
 
                 if (this.settings.depthMap()) {
                     this.tryDepthDownload();
@@ -557,11 +734,13 @@ public class ExportJob {
                 }
             }
 
-            submitDownloadedFrames(videoWriter, downloader, false);
+            if (!linearAccumulate) {
+                submitDownloadedFrames(videoWriter, downloader, false);
+            }
 
-            this.shouldChangeFramebufferSize = false;
+            // Keep shouldChangeFramebufferSize = true so OS window events during pollEvents()
+            // never wipe the export framebuffer override or trigger mid-export GameRenderer.resize().
             boolean cancel = finishFrameNormal(renderTarget, tickIndex, ticks.size());
-            this.shouldChangeFramebufferSize = true;
 
             if (cancel) {
                 ExportJobQueue.drainingQueue = false;
@@ -577,6 +756,87 @@ public class ExportJob {
             String progress = "Finalizing video (" + info + ")... " + time/1000 + "s";
             finishFrameFinal(Minecraft.getInstance().gameRenderer.mainRenderTarget(), progress, false);
         });
+    }
+
+    private void applyFrameState(Minecraft mc, boolean frozen, float deltaTicksFloat, double partialClientTick, boolean handleAudio) {
+        this.configureDeltaTracker(mc, frozen, deltaTicksFloat, partialClientTick);
+        AccurateEntityPositionHandler.apply(mc.level, mc.deltaTracker);
+
+        if (handleAudio) {
+            if (frozen) {
+                FlashbackAudioManager.pauseAll();
+            } else {
+                FlashbackAudioManager.startHandling();
+            }
+        }
+        try {
+            KeyframeHandler keyframeHandler = new MinecraftKeyframeHandler(mc);
+            this.settings.editorState().applyKeyframes(keyframeHandler, (float)(this.settings.startTick() + this.currentTickDouble));
+        } finally {
+            if (handleAudio && !frozen) {
+                FlashbackAudioManager.finishHandling();
+            }
+        }
+    }
+
+    private void configureDeltaTracker(Minecraft mc, boolean frozen, float deltaTicksFloat, double partialClientTick) {
+        this.updateClientFreeze(frozen);
+        DeltaTracker.Timer timer = mc.deltaTracker;
+        timer.updateFrozenState(frozen);
+        timer.updatePauseState(false);
+        timer.deltaTicks = deltaTicksFloat;
+        timer.realtimeDeltaTicks = deltaTicksFloat;
+        timer.deltaTickResidual = (float) partialClientTick;
+        timer.pausedDeltaTickResidual = (float) partialClientTick;
+    }
+
+    private static void setCubeFaceRotation(LocalPlayer player, int faceIndex) {
+        if (faceIndex < 4) {
+            player.setYRot(90.0f * faceIndex - 90.0f);
+            player.setXRot(0.0f);
+        } else if (faceIndex == 4) {
+            player.setYRot(0.0f);
+            player.setXRot(-90.0f);
+        } else if (faceIndex == 5) {
+            player.setYRot(0.0f);
+            player.setXRot(90.0f);
+        }
+        player.setOldRot();
+    }
+
+    private @Nullable FloatBuffer captureAudioBufferIfNeeded() {
+        if (!this.settings.recordAudio()) {
+            return null;
+        }
+        long device = Minecraft.getInstance().getSoundManager().soundEngine.library.currentDevice;
+
+        this.audioSamples += 48000 / this.settings.framerate();
+        int renderSamples = (int) this.audioSamples;
+        this.audioSamples -= renderSamples;
+
+        int channels = this.settings.stereoAudio() ? 2 : 1;
+
+        FloatBuffer audioBuffer = ByteBuffer.allocateDirect(renderSamples * 4 * channels).order(ByteOrder.nativeOrder()).asFloatBuffer();
+        SOFTLoopback.alcRenderSamplesSOFT(device, audioBuffer, renderSamples);
+        return audioBuffer;
+    }
+
+    private static @Nullable ImageFrame captureImmediateFrame(RenderTarget renderTarget, SaveableFramebufferQueue downloader, boolean ssaa) {
+        SaveableFramebuffer saveable = downloader.take();
+        downloader.startDownload(renderTarget, saveable, ssaa);
+        RenderSystem.getDevice().createCommandEncoder().submit();
+
+        while (true) {
+            RenderSystem.executePendingTasks();
+            ImageFrame frame = downloader.finishDownload();
+            if (frame != null) {
+                return frame;
+            }
+            if (downloader.isEmpty()) {
+                return null;
+            }
+            LockSupport.parkNanos("waiting for sub-frame download", 100_000L);
+        }
     }
 
     public void tryDepthDownload() {
@@ -597,7 +857,7 @@ public class ExportJob {
         RenderSystem.executePendingTasks();
 
         FramebufferUtils.clear(renderTarget, EMPTY_CLEAR_COLOUR);
-        minecraft.gameRenderer.render();
+        minecraft.gameRenderer.render(timer, true);
     }
 
     private void updateRandoms(Random random, Random mathRandom) {
@@ -639,6 +899,12 @@ public class ExportJob {
         Minecraft minecraft = Minecraft.getInstance();
 
         replayServer.setDesiredTickRate(20.0f, true);
+
+        // Restore this export job's light scene & global light settings (handles queued exports & scene switches)
+        EditorState exportState = this.settings.editorState();
+        if (exportState != null) {
+            IrlLightsCompat.onEnterReplay(null, exportState.baseLights, exportState.baseLightGlobals);
+        }
 
         if (replayServer.getReplayTick() != this.settings.startTick()) {
             int currentTick = Math.max(0, this.settings.startTick() - 40);
@@ -738,6 +1004,114 @@ public class ExportJob {
         }
     }
 
+    private void encodeCubeOrEquirectFrames(VideoWriter videoWriter, ImageFrame[] frames, @Nullable FloatBuffer audioBuffer) {
+        if (!this.settings.transparent()) {
+            for (ImageFrame frame : frames) {
+                frame.makeOpaque();
+            }
+        }
+
+        int resolutionX = this.settings.resolutionX();
+        int resolutionY = this.settings.resolutionY();
+
+        ImageFrame target = new ImageFrame(resolutionX, resolutionY, frames[0].format, true);
+        target.audioBuffer = audioBuffer != null ? audioBuffer : frames[0].audioBuffer;
+
+        if (this.settings.projection() == ExportProjection.CUBE_MAP) {
+            for (int i = 0; i < frames.length; i++) {
+                int positionX;
+                int positionY;
+
+                if (i < 4) {
+                    positionX = resolutionX * i / 4;
+                    positionY = resolutionY / 3;
+                } else if (i == 4) {
+                    positionX = resolutionX / 4;
+                    positionY = 0;
+                } else if (i == 5) {
+                    positionX = resolutionX / 4;
+                    positionY = resolutionY * 2 / 3;
+                } else {
+                    break;
+                }
+
+                ImageFrame image = frames[i];
+                int sizeX = Math.min(image.width, target.width - positionX);
+                int sizeY = Math.min(image.height, target.height - positionY);
+                image.copyRect(target, 0, 0, positionX, positionY, sizeX, sizeY);
+            }
+        } else {
+            for (int y = 0; y < resolutionY; y++) {
+                for (int x = 0; x < resolutionX; x++) {
+                    double yaw = (double) x / resolutionX * 2.0 * Math.PI;
+                    double pitch = (double) y / resolutionY * Math.PI - Math.PI/2.0;
+
+                    // Sphere xyz
+                    double sx = -Math.sin(yaw) * Math.cos(pitch);
+                    double sy = Math.sin(pitch);
+                    double sz = -Math.cos(yaw) * Math.cos(pitch);
+
+                    // Cube xyz
+                    double a = Math.max(Math.abs(sx), Math.max(Math.abs(sy), Math.abs(sz)));
+                    double cx = sx / a;
+                    double cy = sy / a;
+                    double cz = sz / a;
+
+                    if (cy == -1.0) {
+                        ImageFrame image = frames[4];
+                        int imageX = (int) Math.round((cx+1)/2 * (image.width-1));
+                        int imageY = (int) Math.round((cz+1)/2 * (image.height-1));
+
+                        image.copyPixel(target, imageX, imageY, x, y);
+                    } else if (cy == 1.0) {
+                        ImageFrame image = frames[5];
+                        int imageX = (int) Math.round((cx+1)/2 * (image.width-1));
+                        int imageY = image.height-1 - (int) Math.round((cz+1)/2 * (image.height-1));
+
+                        image.copyPixel(target, imageX, imageY, x, y);
+                    } else if (cz == -1.0) {
+                        ImageFrame image = frames[3];
+                        int imageX = image.width-1 - (int) Math.round((cx+1)/2 * (image.width-1));
+                        int imageY = (int) Math.round((cy+1)/2 * (image.height-1));
+
+                        image.copyPixel(target, imageX, imageY, x, y);
+                    } else if (cz == 1.0) {
+                        ImageFrame image = frames[1];
+                        int imageX = (int) Math.round((cx+1)/2 * (image.width-1));
+                        int imageY = (int) Math.round((cy+1)/2 * (image.height-1));
+
+                        image.copyPixel(target, imageX, imageY, x, y);
+                    } else if (cx == 1.0) {
+                        ImageFrame image = frames[2];
+                        int imageX = image.width-1 - (int) Math.round((cz+1)/2 * (image.width-1));
+                        int imageY = (int) Math.round((cy+1)/2 * (image.height-1));
+
+                        image.copyPixel(target, imageX, imageY, x, y);
+                    } else if (cx == -1.0) {
+                        ImageFrame image = frames[0];
+                        int imageX = (int) Math.round((cz+1)/2 * (image.width-1));
+                        int imageY = (int) Math.round((cy+1)/2 * (image.height-1));
+
+                        image.copyPixel(target, imageX, imageY, x, y);
+                    }
+                }
+            }
+        }
+
+        for (ImageFrame frame : frames) {
+            frame.close();
+        }
+
+        if (this.firstFrame == null) {
+            this.firstFrame = target.toOpaqueRgbaU8NativeImage();
+        }
+        this.writtenFrames += 1;
+
+        long encodeStart = System.nanoTime();
+        videoWriter.encode(target);
+        encodeTimeNanos += System.nanoTime() - encodeStart;
+    }
+
     private void submitDownloadedFrames(VideoWriter videoWriter, SaveableFramebufferQueue downloader, boolean drain) {
         long start = System.currentTimeMillis();
         boolean firstDrainFrame = true;
@@ -763,111 +1137,7 @@ public class ExportJob {
                     }
                 }
 
-                if (!this.settings.transparent()) {
-                    for (ImageFrame frame : frames) {
-                        frame.makeOpaque();
-                    }
-                }
-
-                int resolutionX = this.settings.resolutionX();
-                int resolutionY = this.settings.resolutionY();
-
-                ImageFrame target = new ImageFrame(resolutionX, resolutionY, frames[0].format, true);
-                target.audioBuffer = frames[0].audioBuffer;
-
-                if (this.settings.projection() == ExportProjection.CUBE_MAP) {
-                    for (int i = 0; i < frames.length; i++) {
-                        int positionX;
-                        int positionY;
-
-                        if (i < 4) {
-                            positionX = resolutionX * i / 4;
-                            positionY = resolutionY / 3;
-                        } else if (i == 4) {
-                            positionX = resolutionX / 4;
-                            positionY = 0;
-                        } else if (i == 5) {
-                            positionX = resolutionX / 4;
-                            positionY = resolutionY * 2 / 3;
-                        } else {
-                            break;
-                        }
-
-                        ImageFrame image = frames[i];
-                        int sizeX = Math.min(image.width, target.width - positionX);
-                        int sizeY = Math.min(image.height, target.height - positionY);
-                        image.copyRect(target, 0, 0, positionX, positionY, sizeX, sizeY);
-                    }
-                } else {
-                    for (int y = 0; y < resolutionY; y++) {
-                        for (int x = 0; x < resolutionX; x++) {
-                            double yaw = (double) x / resolutionX * 2.0 * Math.PI;
-                            double pitch = (double) y / resolutionY * Math.PI - Math.PI/2.0;
-
-                            // Sphere xyz
-                            double sx = -Math.sin(yaw) * Math.cos(pitch);
-                            double sy = Math.sin(pitch);
-                            double sz = -Math.cos(yaw) * Math.cos(pitch);
-
-                            // Cube xyz
-                            double a = Math.max(Math.abs(sx), Math.max(Math.abs(sy), Math.abs(sz)));
-                            double cx = sx / a;
-                            double cy = sy / a;
-                            double cz = sz / a;
-
-                            if (cy == -1.0) {
-                                ImageFrame image = frames[4];
-                                int imageX = (int) Math.round((cx+1)/2 * (image.width-1));
-                                int imageY = (int) Math.round((cz+1)/2 * (image.height-1));
-
-                                image.copyPixel(target, imageX, imageY, x, y);
-                            } else if (cy == 1.0) {
-                                ImageFrame image = frames[5];
-                                int imageX = (int) Math.round((cx+1)/2 * (image.width-1));
-                                int imageY = image.height-1 - (int) Math.round((cz+1)/2 * (image.height-1));
-
-                                image.copyPixel(target, imageX, imageY, x, y);
-                            } else if (cz == -1.0) {
-                                ImageFrame image = frames[3];
-                                int imageX = image.width-1 - (int) Math.round((cx+1)/2 * (image.width-1));
-                                int imageY = (int) Math.round((cy+1)/2 * (image.height-1));
-
-                                image.copyPixel(target, imageX, imageY, x, y);
-                            } else if (cz == 1.0) {
-                                ImageFrame image = frames[1];
-                                int imageX = (int) Math.round((cx+1)/2 * (image.width-1));
-                                int imageY = (int) Math.round((cy+1)/2 * (image.height-1));
-
-                                image.copyPixel(target, imageX, imageY, x, y);
-                            } else if (cx == 1.0) {
-                                ImageFrame image = frames[2];
-                                int imageX = image.width-1 - (int) Math.round((cz+1)/2 * (image.width-1));
-                                int imageY = (int) Math.round((cy+1)/2 * (image.height-1));
-
-                                image.copyPixel(target, imageX, imageY, x, y);
-                            } else if (cx == -1.0) {
-                                ImageFrame image = frames[0];
-                                int imageX = (int) Math.round((cz+1)/2 * (image.width-1));
-                                int imageY = (int) Math.round((cy+1)/2 * (image.height-1));
-
-                                image.copyPixel(target, imageX, imageY, x, y);
-                            }
-                        }
-                    }
-                }
-
-                for (ImageFrame frame : frames) {
-                    frame.close();
-                }
-
-                if (this.firstFrame == null) {
-                    this.firstFrame = target.toOpaqueRgbaU8NativeImage();
-                }
-                this.writtenFrames += 1;
-
-                long encodeStart = System.nanoTime();
-                videoWriter.encode(target);
-                encodeTimeNanos += System.nanoTime() - encodeStart;
+                encodeCubeOrEquirectFrames(videoWriter, frames, null);
             } else {
                 ImageFrame frame = downloader.finishDownload();
 
@@ -925,34 +1195,36 @@ public class ExportJob {
             lines.add("Estimated time remaining: ~");
         }
 
-        return this.finishFrame(framebuffer, lines, false, true);
+        return this.finishFrame(framebuffer, lines, false, true, false);
     }
 
     private void finishFrameFinal(RenderTarget framebuffer, String customProgress, boolean forceShow) {
         List<String> lines = new ArrayList<>();
         lines.add(customProgress);
-        this.finishFrame(framebuffer, lines, forceShow, false);
+        this.finishFrame(framebuffer, lines, forceShow, false, false);
     }
 
     private static void finishHiddenFrame() {
         RenderSystem.executePendingTasks();
-        RenderSystem.pollEvents(Minecraft.getInstance().sdlEventHandler);
+        RenderSystem.pollEvents();
         RenderSystem.getDevice().createCommandEncoder().submit();
         RenderSystem.getDynamicUniforms().reset();
         Minecraft.getInstance().levelRenderer.endFrame();
     }
 
-    private boolean finishFrame(RenderTarget framebuffer, List<String> lines, boolean forceShow, boolean showCancel) {
+    private boolean finishFrame(RenderTarget framebuffer, List<String> lines, boolean forceShow, boolean showCancel, boolean endLevelFrame) {
         RenderSystem.executePendingTasks();
-        RenderSystem.pollEvents(Minecraft.getInstance().sdlEventHandler);
+        RenderSystem.pollEvents();
 
         long currentTime = System.currentTimeMillis();
         if (currentTime - this.lastRenderMillis > 1000/60 || forceShow) {
             this.lastRenderMillis = currentTime;
         } else {
-            RenderSystem.getDevice().createCommandEncoder().submit();
-            RenderSystem.getDynamicUniforms().reset();
-            Minecraft.getInstance().levelRenderer.endFrame();
+            if (endLevelFrame) {
+                RenderSystem.getDevice().createCommandEncoder().submit();
+                RenderSystem.getDynamicUniforms().reset();
+                Minecraft.getInstance().levelRenderer.endFrame();
+            }
             return false;
         }
 
@@ -964,6 +1236,14 @@ public class ExportJob {
 
         int windowFramebufferWidth = WindowSizeTracker.getWidth(window);
         int windowFramebufferHeight = WindowSizeTracker.getHeight(window);
+        if (windowFramebufferWidth <= 0 || windowFramebufferHeight <= 0) {
+            if (endLevelFrame) {
+                RenderSystem.getDevice().createCommandEncoder().submit();
+                RenderSystem.getDynamicUniforms().reset();
+                Minecraft.getInstance().levelRenderer.endFrame();
+            }
+            return false;
+        }
 
         displayTarget = FramebufferUtils.resizeOrCreateFramebuffer(displayTarget, windowFramebufferWidth, windowFramebufferHeight, true);
         FramebufferUtils.clear(displayTarget, FramebufferUtils.BLACK_CLEAR_COLOUR);
@@ -985,9 +1265,9 @@ public class ExportJob {
         }
         FramebufferUtils.blitTo(framebuffer.getColorTextureView(), displayTarget, framebufferX1, framebufferY1, framebufferX2, framebufferY2);
 
-        float guiScale = Math.min(windowFramebufferWidth / 420, windowFramebufferHeight / 240);
-        int scaledWidth = (int) Math.ceil(windowFramebufferWidth / guiScale);
-        int scaledHeight = (int) Math.ceil(windowFramebufferHeight / guiScale);
+        float guiScale = Math.max(1.0f, Math.min(windowFramebufferWidth / 420, windowFramebufferHeight / 240));
+        int scaledWidth = Math.max(1, (int) Math.ceil(windowFramebufferWidth / guiScale));
+        int scaledHeight = Math.max(1, (int) Math.ceil(windowFramebufferHeight / guiScale));
 
         if (projectionBuffers == null) {
             projectionBuffers = new ProjectionMatrixBuffer("flashback export");
@@ -1007,7 +1287,7 @@ public class ExportJob {
 
         lines.add("");
 
-        boolean debugPressed = InputHelper.isKeyDownRaw(ImGuiKey.F3);
+        boolean debugPressed = GLFW.glfwGetKey(Minecraft.getInstance().getWindow().handle(), GLFW.GLFW_KEY_F3) != GLFW.GLFW_RELEASE;
         if (pressedDebugKey != debugPressed) {
             pressedDebugKey = debugPressed;
             if (pressedDebugKey) {
@@ -1018,6 +1298,7 @@ public class ExportJob {
         if (showingDebug) {
             lines.add("ST: " + serverTickTimeNanos/1000000 + ", CT: " + clientTickTimeNanos/1000000);
             lines.add("RT: " + renderTimeNanos/1000000 + ", ET: " + encodeTimeNanos/1000000);
+            lines.add("Sub-frames: " + this.totalSubFrames + (this.settings.accumulateSubFrames() && this.totalSubFrames > 1 ? " (Linear Acc)" : " (Temporal)"));
         } else {
             lines.add("Press [F3] to show debug info");
         }
@@ -1025,7 +1306,7 @@ public class ExportJob {
         lines.add("");
 
         if (showCancel) {
-            if (InputHelper.isKeyDownRaw(ImGuiKey.Escape)) {
+            if (GLFW.glfwGetKey(Minecraft.getInstance().getWindow().handle(), GLFW.GLFW_KEY_ESCAPE) != GLFW.GLFW_RELEASE) {
                 long current = System.currentTimeMillis();
                 if (this.escapeCancelStartMillis <= 0 || current < this.escapeCancelStartMillis) {
                     this.escapeCancelStartMillis = current;
@@ -1057,8 +1338,8 @@ public class ExportJob {
             }
         }
 
-        double mouseX = ReplayUI.imguiWindower.getRawMouseX() / window.getScreenWidth() * scaledWidth;
-        double mouseY = ReplayUI.imguiWindower.getRawMouseY() / window.getScreenHeight() * scaledHeight;
+        double mouseX = ReplayUI.imguiGlfw.rawMouseX / window.getScreenWidth() * scaledWidth;
+        double mouseY = ReplayUI.imguiGlfw.rawMouseY / window.getScreenHeight() * scaledHeight;
 
         y += font.lineHeight / 2 + 1;
 
@@ -1069,14 +1350,10 @@ public class ExportJob {
             var prepared = font.prepareText(underlined.getVisualOrderText(), x - patreonWidth/2f, y, -1, true, false, 0);
             preparedTexts.add(prepared);
 
-            if (InputHelper.isMouseDownRaw(ImGuiMouseButton.Left)) {
+            if (GLFW.glfwGetMouseButton(window.handle(), GLFW.GLFW_MOUSE_BUTTON_LEFT) != 0) {
                 if (!this.patreonLinkClicked) {
                     this.patreonLinkClicked = true;
-                    try {
-                        Blaze3D.openUri(new URI(patreon));
-                    } catch (URISyntaxException e) {
-                        throw new RuntimeException(e);
-                    }
+                    Util.getPlatform().openUri(patreon);
                 }
             } else {
                 this.patreonLinkClicked = false;
@@ -1118,29 +1395,25 @@ public class ExportJob {
                     try (FlashbackDrawBuffer drawBuffer = new FlashbackDrawBuffer(GpuBuffer.USAGE_MAP_WRITE)) {
                         drawBuffer.upload(meshData);
                         PreparedRenderType prepared = renderType.prepare();
-                        try (RenderPass renderPass = RenderSystem.getDevice().createCommandEncoder().createRenderPass(
-                            () -> "flashback export overlay",
-                            Objects.requireNonNull(displayTarget.getColorTextureView()), Optional.empty(),
-                            Objects.requireNonNull(displayTarget.getDepthTextureView()), OptionalDouble.empty())
-                        ) {
-                            drawBuffer.drawRenderType(prepared, renderPass);
-                        }
+                        PreparedRenderType withCustomTarget = new PreparedRenderType(prepared.pipeline(), new OutputTarget("Flashback Info", () -> displayTarget),
+                            prepared.dynamicTransforms(), prepared.scissorState(), prepared.textures());
+                        drawBuffer.drawRenderType(withCustomTarget);
                     }
                 }
             }
         }
 
-        if (!window.isIconified()) {
+        if (!window.isMinimized()) {
             var windowSurface = Minecraft.getInstance().windowSurface();
 
             try {
-                boolean needsReconfigure = true;
-                var currentConfig = windowSurface.currentConfiguration().orElse(null);
-                if (currentConfig != null) {
-                    needsReconfigure = currentConfig.width() != windowFramebufferWidth || currentConfig.height() != windowFramebufferHeight;
-                }
-                if (needsReconfigure || windowSurface.isSuboptimal()) {
-                    GpuSurface.Configuration config = new GpuSurface.Configuration(windowFramebufferWidth, windowFramebufferHeight, GpuSurface.PresentMode.FIFO);
+                Optional<GpuSurface.Configuration> currentConfig = windowSurface.currentConfiguration();
+                if (shouldReconfigureSurface(currentConfig, windowSurface.isSuboptimal(), windowFramebufferWidth, windowFramebufferHeight)) {
+                    GpuSurface.PresentMode presentMode = currentConfig
+                        .map(GpuSurface.Configuration::presentMode)
+                        .filter(mode -> windowSurface.supportedPresentModes().contains(mode))
+                        .orElse(GpuSurface.PresentMode.FIFO);
+                    GpuSurface.Configuration config = new GpuSurface.Configuration(windowFramebufferWidth, windowFramebufferHeight, presentMode);
                     windowSurface.configure(config);
                 }
                 windowSurface.acquireNextTexture();
@@ -1160,7 +1433,9 @@ public class ExportJob {
         }
 
         RenderSystem.getDynamicUniforms().reset();
-        Minecraft.getInstance().levelRenderer.endFrame();
+        if (endLevelFrame) {
+            Minecraft.getInstance().levelRenderer.endFrame();
+        }
 
         return cancel;
     }
@@ -1271,6 +1546,5 @@ public class ExportJob {
 
         return ticks;
     }
-
 
 }

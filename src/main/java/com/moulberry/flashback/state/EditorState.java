@@ -5,6 +5,8 @@ import com.moulberry.flashback.FilePlayerSkin;
 import com.moulberry.flashback.Flashback;
 import com.moulberry.flashback.FlashbackGson;
 import com.moulberry.flashback.combo_options.GlowingOverride;
+import com.moulberry.flashback.compat.irlights.GlobalLightSettingsData;
+import com.moulberry.flashback.compat.irlights.LightKeyframeData;
 import com.moulberry.flashback.configuration.FlashbackConfigV1;
 import com.moulberry.flashback.keyframe.change.KeyframeChange;
 import com.moulberry.flashback.keyframe.change.KeyframeChangeTickrate;
@@ -65,6 +67,9 @@ public class EditorState {
     public Set<String> filteredParticles = new HashSet<>();
     public Map<UUID, EnumSet<EquipmentSlot>> hiddenEquipment = new HashMap<>();
     public Map<UUID, EnumSet<PlayerModelPart>> hiddenModelParts = new HashMap<>();
+
+    public List<LightKeyframeData> baseLights = new ArrayList<>();
+    public @Nullable GlobalLightSettingsData baseLightGlobals = null;
 
     public EditorState() {
         this.scenes = new ArrayList<>();

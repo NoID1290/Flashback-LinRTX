@@ -85,7 +85,6 @@ import net.minecraft.world.clock.WorldClocks;
 import net.minecraft.world.entity.Entity;
 import net.minecraft.world.entity.ExperienceOrb;
 import net.minecraft.world.entity.PositionMoveRotation;
-import net.minecraft.world.entity.PositionPath;
 import net.minecraft.world.entity.item.ItemEntity;
 import net.minecraft.world.entity.player.Inventory;
 import net.minecraft.world.entity.player.Player;
@@ -795,8 +794,8 @@ public class ReplayServer extends IntegratedServer {
             this.gamePacketHandler.flushPendingEntities();
 
             try {
-                int x = packet.x();
-                int z = packet.z();
+                int x = packet.getX();
+                int z = packet.getZ();
                 LevelChunk chunk = this.gamePacketHandler.level().getChunk(x, z);
 
                 if (Flashback.EXPORT_JOB != null || !doesCachedChunkIdMatch(chunk, index) || this.gamePacketHandler.forceSendChunksDueToMovingPistonShenanigans.contains(ChunkPos.pack(x, z))) {
@@ -1079,6 +1078,9 @@ public class ReplayServer extends IntegratedServer {
         tickResourcePacks(editorState);
 
         if (this.sendFinishedServerTick.compareAndExchange(true, false)) {
+            // Ensure asynchronous server light updates finish and transmit their light packets
+            // before signaling FinishedServerTick to the exporting client.
+            this.gamePacketHandler.waitForPendingLightUpdates(this::pollTask);
             for (ReplayPlayer replayViewer : this.replayViewers) {
                 ServerPlayNetworking.send(replayViewer, FinishedServerTick.INSTANCE);
             }
@@ -1209,12 +1211,9 @@ public class ReplayServer extends IntegratedServer {
                         byte quantizedYRot = (byte) Mth.floor(serverEntity.entity.getYRot() * 256.0F / 360.0F);
                         byte quantizedXRot = (byte) Mth.floor(serverEntity.entity.getXRot() * 256.0F / 360.0F);
 
-                        PositionPath position = serverEntity.interpolationTracker.getPositionPath(trackingPosition);
-                        serverEntity.interpolationTracker.clear();
-
                         if (!serverEntity.entity.isPassenger() && !serverEntity.positionCodec.getBase().equals(trackingPosition)) {
                             trackedEntity.sendToTrackingPlayers(new ClientboundEntityPositionSyncPacket(serverEntity.entity.getId(),
-                                position, serverEntity.entity.getYRot(), serverEntity.entity.getXRot(), serverEntity.wasOnGround));
+                                    PositionMoveRotation.of(serverEntity.entity), serverEntity.wasOnGround));
                             serverEntity.positionCodec.setBase(trackingPosition);
                             serverEntity.lastSentYRot = quantizedYRot;
                             serverEntity.lastSentXRot = quantizedXRot;

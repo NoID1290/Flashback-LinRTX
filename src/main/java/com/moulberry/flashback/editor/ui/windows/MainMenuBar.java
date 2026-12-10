@@ -1,6 +1,7 @@
 package com.moulberry.flashback.editor.ui.windows;
 
 import com.moulberry.flashback.Flashback;
+import com.moulberry.flashback.compat.irlights.IrlLightsCompat;
 import com.moulberry.flashback.configuration.FlashbackConfigV1;
 import com.moulberry.flashback.exporting.ExportJobQueue;
 import com.moulberry.flashback.screen.select_replay.SelectReplayScreen;
@@ -95,6 +96,12 @@ public class MainMenuBar {
         }
         if (ImGui.menuItem(I18n.get("flashback.keybinds") + "##Keybinds")) {
             WindowType.KEYBINDS.toggle();
+        }
+        if (IrlLightsCompat.isLoaded()) {
+            boolean lightsOpen = IrlLightsCompat.isEditorVisible();
+            if (ImGui.menuItem(I18n.get("flashback.lights") + "##IRLights", "", lightsOpen)) {
+                IrlLightsCompat.toggleEditorVisible();
+            }
         }
 
         ImGui.separator();

@@ -13,6 +13,8 @@ public class ForceDefaultExportSettings {
     public Boolean resetRng = null;
     public Boolean ssaa = null;
     public Boolean noGui = null;
+    public Integer convergenceSubFrames = null;
+    public Boolean accumulateSubFrames = null;
 
     public VideoContainer container = null;
     public VideoCodec videoCodec = null;
@@ -41,6 +43,12 @@ public class ForceDefaultExportSettings {
         }
         if (this.noGui != null) {
             config.noGui = this.noGui;
+        }
+        if (this.convergenceSubFrames != null) {
+            config.convergenceSubFrames = new int[]{Math.max(0, this.convergenceSubFrames)};
+        }
+        if (this.accumulateSubFrames != null) {
+            config.accumulateSubFrames = this.accumulateSubFrames;
         }
         if (this.container != null) {
             config.container = this.container;

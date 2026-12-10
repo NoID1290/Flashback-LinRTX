@@ -26,6 +26,7 @@ public class KeyframeTrack {
     public boolean enabled = true;
     public String customName = null;
     public int customColour = 0;
+    public String targetLightUid = null;
 
     public transient ImString nameEditField = null;
     public transient boolean forceFocusTrack = false;
@@ -52,6 +53,9 @@ public class KeyframeTrack {
 
         Map.Entry<Integer, Keyframe> lowerEntry = keyframeTimes.floorEntry((int) tick);
         if (lowerEntry == null) {
+            if (this.keyframeType.clampOutsideRange()) {
+                return keyframeTimes.firstEntry().getValue().createChange();
+            }
             return null;
         }
 
@@ -71,7 +75,7 @@ public class KeyframeTrack {
         // Get next entry, skip if tick is not between two keyframes
         Map.Entry<Integer, Keyframe> ceilEntry = keyframeTimes.ceilingEntry(lowerEntry.getKey() + 1);
         if (ceilEntry == null) {
-            if ((int) tick == lowerEntry.getKey()) {
+            if ((int) tick == lowerEntry.getKey() || this.keyframeType.clampOutsideRange()) {
                 return lowerKeyframe.createChange();
             }
             return null;

@@ -1,9 +1,10 @@
 package com.moulberry.flashback.editor.ui;
 
+import com.mojang.blaze3d.opengl.GlStateManager;
 import com.mojang.blaze3d.pipeline.RenderTarget;
-import com.mojang.blaze3d.platform.InputConstants;
 import com.mojang.blaze3d.platform.Window;
 import com.moulberry.flashback.Flashback;
+import com.moulberry.flashback.compat.irlights.IrlLightsCompat;
 import com.moulberry.flashback.configuration.FlashbackConfigV1;
 import com.moulberry.flashback.editor.ui.windows.ExportDoneWindow;
 import com.moulberry.flashback.editor.ui.windows.ExportQueueWindow;
@@ -46,8 +47,7 @@ import org.jetbrains.annotations.Nullable;
 import org.joml.Matrix4f;
 import org.joml.Quaternionf;
 import org.joml.Vector4f;
-import org.lwjgl.sdl.SDLKeyboard;
-import org.lwjgl.sdl.SDLScancode;
+import org.lwjgl.glfw.GLFW;
 
 import java.io.IOException;
 import java.io.InputStream;
@@ -59,7 +59,7 @@ import java.util.function.Predicate;
 
 public class ReplayUI {
 
-    public static final CustomImGuiWindower imguiWindower = new CustomImGuiWindowerSdl();
+    public static final CustomImGuiImplGlfw imguiGlfw = new CustomImGuiImplGlfw();
     public static final CustomImGuiImplB3D imguiRenderer = new CustomImGuiImplB3D();
     private static boolean initialized = false;
 
@@ -160,10 +160,10 @@ public class ReplayUI {
         imGuiIO.addConfigFlags(ImGuiConfigFlags.DockingEnable);
         imGuiIO.setConfigMacOSXBehaviors(InputQuirks.REPLACE_CTRL_KEY_WITH_CMD_KEY);
 
-        imguiWindower.init(Minecraft.getInstance().getWindow().handle());
+        imguiGlfw.init(Minecraft.getInstance().getWindow().handle(), true);
         imguiRenderer.init();
 
-        contentScale = imguiWindower.getContentScale();
+        contentScale = imguiGlfw.contentScale;
         initFonts(languageCode);
 
         ReplayUIDefaults.applyStyle(ImGui.getStyle());
@@ -229,18 +229,17 @@ public class ReplayUI {
         rangesBuilder.addChar('\u2193'); // Down Arrow
 
         // Make sure every printable key on the keyboard is present
-        for (int i = SDLScancode.SDL_SCANCODE_A; i < SDLScancode.SDL_SCANCODE_COUNT; i++) {
-            int keycode = SDLKeyboard.SDL_GetKeyFromScancode(i, (short)0, false);
-            if (keycode == 0) {
-                continue;
-            }
-            String key = SDLKeyboard.SDL_GetKeyName(keycode);
-            if (key != null && !key.isEmpty()) {
-                rangesBuilder.addText(key);
-                rangesBuilder.addText(key.toLowerCase());
-                rangesBuilder.addText(key.toUpperCase());
-                rangesBuilder.addText(key.toLowerCase(Locale.ROOT));
-                rangesBuilder.addText(key.toUpperCase(Locale.ROOT));
+        for (int i = GLFW.GLFW_KEY_SPACE; i <= GLFW.GLFW_KEY_LAST; i++) {
+            int scancode = GLFW.glfwGetKeyScancode(i);
+            if (scancode != -1) {
+                String key = GLFW.glfwGetKeyName(i, -1);
+                if (key != null) {
+                    rangesBuilder.addText(key);
+                    rangesBuilder.addText(key.toLowerCase());
+                    rangesBuilder.addText(key.toUpperCase());
+                    rangesBuilder.addText(key.toLowerCase(Locale.ROOT));
+                    rangesBuilder.addText(key.toUpperCase(Locale.ROOT));
+                }
             }
         }
 
@@ -321,6 +320,8 @@ public class ReplayUI {
         builder.addChar('\ue3a1');
         builder.addChar('\ue41a'); // Rotate CW
         builder.addChar('\ue419'); // Rotate CCW
+        builder.addChar('\ue0f0'); // Lightbulb (IRL Light)
+        builder.addChar('\ue429'); // Tune (IRL Light Settings)
         return builder.buildRanges();
     }
 
@@ -418,7 +419,7 @@ public class ReplayUI {
     }
 
     public static boolean isMovingCamera() {
-        return imguiWindower.isGrabbed() && imguiWindower.getMouseHandledBy() == MouseHandledBy.GAME;
+        return imguiGlfw.isGrabbed() && imguiGlfw.getMouseHandledBy() == CustomImGuiImplGlfw.MouseHandledBy.GAME;
     }
 
     public static void setInfoOverlay(String text) {
@@ -429,6 +430,16 @@ public class ReplayUI {
     public synchronized static void setInfoOverlayShort(String text) {
         infoOverlayText = text;
         infoOverlayEndMillis = System.currentTimeMillis() + 1000;
+    }
+
+    public static void setupMainViewport() {
+        var window = Minecraft.getInstance().getWindow();
+
+        int frameBottom = window.height - (frameY + frameHeight);
+        GlStateManager._viewport(frameX * window.getWidth() / window.getScreenWidth(),
+            frameBottom * window.getHeight() / window.getScreenHeight(),
+            Math.max(1, frameWidth * window.getWidth() / window.getScreenWidth()),
+            Math.max(1, frameHeight * window.getHeight() / window.getScreenHeight()));
     }
 
     public static float getUiScale() {
@@ -495,7 +506,7 @@ public class ReplayUI {
         if (window.getWidth() > 0 && window.getWidth() <= 16384 && window.getHeight() > 0 && window.getHeight() <= 16384) {
             ((WindowExt)(Object)Minecraft.getInstance().getWindow()).flashback$updateScaledFramebuffer(true);
         }
-        imguiWindower.ungrab();
+        imguiGlfw.ungrab();
 
         if (!activeLastFrame) {
             // Make sure the vanilla grab state is correct
@@ -511,8 +522,14 @@ public class ReplayUI {
             }
         } else {
             // Forcefully ungrab the cursor
-            InputConstants.releaseMouse(Minecraft.getInstance().getWindow(), ImGui.getMainViewport().getSizeX()/2f, ImGui.getMainViewport().getSizeY()/2f);
+            long handle = ImGui.getMainViewport().getPlatformHandle();
+            if (GLFW.glfwGetInputMode(handle, GLFW.GLFW_CURSOR) != GLFW.GLFW_CURSOR_NORMAL) {
+                GLFW.glfwSetInputMode(handle, GLFW.GLFW_CURSOR, GLFW.GLFW_CURSOR_NORMAL);
+                GLFW.glfwSetCursorPos(handle, ImGui.getMainViewport().getSizeX()/2f, ImGui.getMainViewport().getSizeY()/2f);
+            }
         }
+
+        imguiGlfw.setViewportWindowsHidden(!activeLastFrame);
     }
 
     public static boolean isImGuiContextActive() {
@@ -527,6 +544,8 @@ public class ReplayUI {
         }
 
         init();
+
+        GlStateManager._disableColorLogicOp(); // Needed on 1.21.5 because vanilla doesn't reset this after rendering
 
         long oldImGuiContext = ImGui.getCurrentContext().ptr;
         ImGui.setCurrentContext(imGuiContext);
@@ -555,11 +574,11 @@ public class ReplayUI {
 
         if (!isActiveInternal()) {
             transitionActiveState(false);
-            imguiWindower.setReleaseAllKeys(true);
+            imguiGlfw.updateReleaseAllKeys(true);
             focusMainWindowCounter = 5;
             return;
         } else {
-            imguiWindower.setReleaseAllKeys(false);
+            imguiGlfw.updateReleaseAllKeys(false);
         }
 
         if (!ImGui.isAnyMouseDown()) {
@@ -567,7 +586,7 @@ public class ReplayUI {
             if (newGlobalScale < 0.25) newGlobalScale = 0.25f;
             if (newGlobalScale > 4) newGlobalScale = 4f;
 
-            float newContentScale = ((int)(imguiWindower.getContentScale() * 16))/16f;
+            float newContentScale = ((int)(imguiGlfw.contentScale * 16))/16f;
             if (newContentScale < 0.125) newContentScale = 0.125f;
             if (newContentScale > 8) newContentScale = 8f;
 
@@ -581,7 +600,7 @@ public class ReplayUI {
             }
         }
 
-        imguiWindower.newFrame();
+        imguiGlfw.newFrame();
         ImGui.newFrame();
 
         confirmPressed = ImGui.isKeyPressed(ImGuiKey.Enter);
@@ -603,7 +622,7 @@ public class ReplayUI {
             ImGuiHelper.endFrame();
 
             transitionActiveState(false);
-            imguiWindower.setReleaseAllKeys(true);
+            imguiGlfw.updateReleaseAllKeys(true);
             focusMainWindowCounter = 5;
             return;
         }
@@ -837,7 +856,7 @@ public class ReplayUI {
             if (ImGui.isWindowHovered() && ReplayUI.getIO().getMousePosY() > ImGui.getWindowPosY()) {
                 isFrameHovered = true;
 
-                if (Minecraft.getInstance().gui.screen() != null) {
+                if (Minecraft.getInstance().gui.screen() != null || IrlLightsCompat.wantsMouse()) {
                     ImGui.setNextFrameWantCaptureMouse(false);
                 } else {
                     boolean isMovingCamera = isMovingCamera();
@@ -913,6 +932,11 @@ public class ReplayUI {
         ImGui.render();
         ImGuiHelper.endFrame();
 
+        long ctx = GLFW.glfwGetCurrentContext();
+        ImGui.updatePlatformWindows();
+        ImGui.renderPlatformWindowsDefault();
+        GLFW.glfwMakeContextCurrent(ctx);
+
         var drawData = ImGui.getDrawData();
         if (drawData != null) {
             compositeOnTop = imguiRenderer.renderDrawData(drawData);
@@ -925,16 +949,16 @@ public class ReplayUI {
         transitionActiveState(true);
     }
 
-    public static boolean isMainFrameHovered() {
-        return isFrameHovered;
-    }
-
     public static boolean isMainFrameActive() {
         return isFrameFocused;
     }
 
+    public static boolean isFrameHoveredPublic() {
+        return isFrameHovered;
+    }
+
     private static void handleBasicInputs() {
-        if (ImGui.isMouseClicked(ImGuiMouseButton.Right)) {
+        if (ImGui.isMouseClicked(GLFW.GLFW_MOUSE_BUTTON_RIGHT)) {
             HitResult result = getLookTarget();
             if (result instanceof EntityHitResult entityHitResult) {
                 if (Minecraft.getInstance().player == Minecraft.getInstance().getCameraEntity()) {
@@ -946,9 +970,11 @@ public class ReplayUI {
             return;
         }
 
-        if (ImGui.isMouseClicked(ImGuiMouseButton.Left)) {
-            int key = -ImGuiMouseButton.Left-1;
-            imguiWindower.setGrabbed(true, key, frameX + frameWidth / 2f, frameY + frameHeight / 2f);
+        if (ImGui.isMouseClicked(GLFW.GLFW_MOUSE_BUTTON_LEFT)) {
+            int key = -GLFW.GLFW_MOUSE_BUTTON_LEFT-1;
+            if (key != 0) {
+                imguiGlfw.setGrabbed(true, key, true, frameX + frameWidth / 2f, frameY + frameHeight / 2f);
+            }
         }
     }
 
